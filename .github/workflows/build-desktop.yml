@@ -6,6 +6,9 @@ on:
       - build
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     name: Windows x64
@@ -59,3 +62,15 @@ jobs:
           path: source/desktop/dist/*.exe
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish test prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.6.2-win-test
+          name: mem0 0.6.2 Windows 测试包（自测用）
+          prerelease: true
+          make_latest: false
+          target_commitish: ${{ github.sha }}
+          files: source/desktop/dist/*.exe
+          fail_on_unmatched_files: true
+          body: 自动打包的测试版安装包，仅供自测，未签名。
