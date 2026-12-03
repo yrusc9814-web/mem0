@@ -1085,7 +1085,7 @@
       renderSettingsAi();
     });
     const oldDesc = n
-      ? `还有 ${nf.format(n)} 个历史会话待整理${n > batch ? `，每次整理 ${nf.format(batch)} 个` : ''}。不会自动跑，需要时手动整理。${ai.enabled ? '' : '先开启 AI 自动整理。'}`
+      ? `还有 ${nf.format(n)} 个历史会话待整理${n > batch ? `，每次整理 ${nf.format(batch)} 个` : ''}。后台会自动慢慢整理（每分钟最多 5 个，新会话优先），也可以手动整理。${ai.enabled ? '' : '先开启 AI 自动整理。'}`
       : '没有待整理的历史会话';
     const old = h('div', { class: 'grow' },
       h('div', { class: 'grow-main' }, h('div', { class: 'nm' }, '历史旧会话'), h('div', { class: 'ds', 'data-unorganized': String(n) }, oldDesc)),

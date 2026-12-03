@@ -40,6 +40,8 @@ const NEW_PROJECT_TARGET = '__new_project__';
 const AI_PITFALL_GROUP = '踩坑与经验库';
 /** 主动整理旧对话的默认批大小 */
 const DEFAULT_OLD_BATCH = 20;
+/** 后台每轮自动整理旧对话的默认上限（没有新会话待整理时才跑） */
+const AUTO_OLD_PER_TICK = 5;
 
 /** 默认网络超时（SPEC 3.2：30 秒） */
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -1059,8 +1061,41 @@ function shortError(error) {
   return msg.split('\n')[0].slice(0, 300);
 }
 
+/** 从错误对象 / 消息里取 HTTP 状态码（callChat 统一抛 `HTTP <status>`）。 */
+function httpStatusOf(error) {
+  if (!error) return 0;
+  const direct = Number(error.status || error.statusCode || (error.response && error.response.status));
+  if (Number.isFinite(direct) && direct >= 100 && direct <= 599) return direct;
+  const m = /\bHTTP\s*(\d{3})\b/i.exec(String(error.message || error));
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * 全局性 AI 失败判定（不怪当前会话，不累计失败次数，并让调用方停止本轮）：
+ * 网络异常、超时、HTTP 401/403/408/429/5xx、地址/运行环境等配置错误。
+ * 返回 false 表示会话自身失败（应计 1 次）：模型返回体解析不出 JSON 对象、
+ * 其他 HTTP 4xx（如 400 内容过长）、以「AI 接口」开头的返回体错误。
+ */
+function isTransientAiError(error) {
+  if (!error) return true;
+  const status = httpStatusOf(error);
+  if (status) {
+    if (status === 401 || status === 403 || status === 408 || status === 429 || status >= 500) return true;
+    if (status >= 400) return false;
+  }
+  const msg = String(error.message || error);
+  // 返回体自身错误：模型/上游给的内容有问题，算这个会话的失败
+  if (/^AI 接口/.test(msg) && !/^AI 接口(?:无响应|地址无效)/.test(msg)) return false;
+  const code = String(error.code || (error.cause && error.cause.code) || '');
+  if (/^(?:E(?:TIMEDOUT|CONNRESET|CONNREFUSED|HOSTUNREACH|NETUNREACH|NETDOWN|AI_AGAIN|NOTFOUND|PIPE|CONNABORTED)|UND_ERR_)/i.test(code)) return true;
+  if (error.name === 'AbortError') return true;
+  if (/(?:超时|timeout|timed out|abort(?:ed)?|socket hang up|fetch failed|network|网络|连接(?:失败|被重置|中断))/i.test(msg)) return true;
+  // 其余未知错误不把锅算到会话头上（避免误伤后被永久跳过）。
+  return true;
+}
+
 class AiOrganizer {
-  constructor({ store, electron, fetchImpl, idleMs, checkIntervalMs, now, timeoutMs } = {}) {
+  constructor({ store, electron, fetchImpl, idleMs, checkIntervalMs, now, timeoutMs, autoOldPerTick } = {}) {
     this.store = store || null;
     this.electron = electron || null;
     this.fetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
@@ -1068,6 +1103,10 @@ class AiOrganizer {
     this.checkIntervalMs = Number.isFinite(checkIntervalMs) && checkIntervalMs > 0 ? checkIntervalMs : 60 * 1000;
     this.now = typeof now === 'function' ? now : Date.now;
     this.timeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+    // 每轮自动整理旧会话的条数；0 表示关闭后台旧会话整理（手动按钮不受影响）
+    this.autoOldPerTick = Number.isFinite(autoOldPerTick) && autoOldPerTick >= 0
+      ? Math.trunc(autoOldPerTick)
+      : AUTO_OLD_PER_TICK;
 
     this.organizing = false;
     this.unorganizedCount = 0;
@@ -1075,6 +1114,8 @@ class AiOrganizer {
     this.statusOk = false;
     this._timer = null;
     this._checking = false;
+    this._checkDone = null;
+    this._lastFailTransient = false;
     this._lastError = '';
     this._ollamaEffortCache = new Map();
     this._loadConfig();
@@ -1693,10 +1734,11 @@ class AiOrganizer {
   /**
    * 手动触发一次空闲检查（定时器与单测共用）。同一时间只允许一轮检查，
    * 每轮内部串行调用 organizeConversation，因此同一时间只有一个 LLM 请求。
+   * 先整理新会话；只有本轮没有新会话待整理、且未遇全局性失败时，才小批量整理旧会话。
    */
   async checkNow() {
     if (this._checking) return 0;
-    this._checking = true;
+    const endCheck = this._beginCheck();
     try {
       if (!this._aiUsable()) {
         this._refreshUnorganizedCount();
@@ -1708,16 +1750,60 @@ class AiOrganizer {
       const idleBefore = Number(this.now()) - this.idleMs;
       const rows = this.store.listAiIdleCandidates({ watermark, idleBefore, limit: 20 });
       let organized = 0;
+      let hitTransient = false;
       for (const row of rows) {
         if (!this.config.enabled || !this._aiUsable()) break;
         const r = await this.organizeConversation(row.id);
         if (r) organized++;
+        else if (this._lastFailTransient) { hitTransient = true; break; }
+      }
+      // 新会话优先：本轮有新会话候选（不论成功与否）都不碰旧会话
+      if (!rows.length && !hitTransient && this.config.enabled && this._aiUsable()) {
+        organized += await this._organizeOldBatch(watermark, this.autoOldPerTick);
       }
       this._refreshUnorganizedCount();
       return organized;
     } finally {
-      this._checking = false;
+      endCheck();
     }
+  }
+
+  /** 标记一轮检查开始；返回结束函数（同时唤醒等待中的手动整理）。 */
+  _beginCheck() {
+    this._checking = true;
+    let resolve = null;
+    this._checkDone = new Promise((r) => { resolve = r; });
+    return () => {
+      this._checking = false;
+      this._checkDone = null;
+      if (resolve) resolve();
+    };
+  }
+
+  /** 等待后台这一轮跑完，然后原子地占住 _checking（手动整理专用）。 */
+  async _acquireCheck() {
+    while (this._checking) {
+      const done = this._checkDone;
+      if (done) await done;
+      else await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return this._beginCheck();
+  }
+
+  /** 串行整理一批旧会话；遇到全局性失败立即停下，避免一次网络故障连坐整批。 */
+  async _organizeOldBatch(watermark, limit) {
+    const n = Math.max(0, Math.min(Math.trunc(Number(limit) || 0), 500));
+    if (!n) return 0;
+    if (!this.store || typeof this.store.listAiOldCandidates !== 'function') return 0;
+    const rows = this.store.listAiOldCandidates({ watermark, limit: n });
+    let organized = 0;
+    for (const row of rows) {
+      if (!this.config.enabled || !this._aiUsable()) break;
+      const r = await this.organizeConversation(row.id);
+      if (r) organized++;
+      else if (this._lastFailTransient) break;
+    }
+    return organized;
   }
 
   /**
@@ -1727,6 +1813,8 @@ class AiOrganizer {
   async organizeConversation(id) {
     if (!id || this.organizing || !this._aiUsable()) return null;
     this.organizing = true;
+    // 每次调用先清空上一次的失败类型；早退（不存在/无消息等）不计数也不影响调用方。
+    this._lastFailTransient = false;
     try {
       const conv = this.store.getConversation(id, { fromSeq: 0, limit: 1 });
       if (!conv) return null;
@@ -1746,17 +1834,30 @@ class AiOrganizer {
         { role: 'user', content: prompt },
       ]);
       const data = parseLLMJson(text);
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        // 模型返回了但解析不出合法 JSON 对象：算这个会话自己的失败
+        this._lastFailTransient = false;
+        this._bumpAiFail(id);
+        return null;
+      }
       // 水位用本次实际送审的消息条数，请求飞行期间新入库的消息留给下一轮
       const result = this._applyOrganization(conv, data, messages.length);
       if (result) this._refreshUnorganizedCount();
       return result;
     } catch (e) {
       this._lastError = shortError(e);
+      this._lastFailTransient = isTransientAiError(e);
+      if (!this._lastFailTransient) this._bumpAiFail(id);
       return null;
     } finally {
       this.organizing = false;
     }
+  }
+
+  /** 会话自身整理失败 +1（store 未提供该方法时静默跳过，便于纯单测替身）。 */
+  _bumpAiFail(id) {
+    if (!this.store || typeof this.store.bumpAiFailCount !== 'function') return;
+    try { this.store.bumpAiFailCount(id); } catch { /* 计数失败不阻断整理流程 */ }
   }
 
   /** 按 SPEC 3.6 严格写入：标题/事项锁保护 + 仅踩坑分组 + 推进事项合并。 */
@@ -1903,7 +2004,8 @@ class AiOrganizer {
 
   /**
    * 主动整理历史旧会话（用户点击「整理旧对话」才调用）。
-   * 按 limit 串行逐条处理；中途 enabled 被关闭立即停止。
+   * 按 limit 串行逐条处理；若后台这一轮正在跑则先等它结束，执行期间占住 _checking，
+   * 避免手动与自动抢同一批会话；中途 enabled 关闭或遇到全局性失败立即停止。
    */
   async organizeOldConversations({ limit } = {}) {
     const rawLimit = Number(limit);
@@ -1920,15 +2022,26 @@ class AiOrganizer {
     if (!this.store || typeof this.store.listAiOldCandidates !== 'function') {
       return { organized: 0, remaining: this._refreshUnorganizedCount() };
     }
-    const rows = this.store.listAiOldCandidates({ watermark, limit: batch });
-    let organized = 0;
-    for (const row of rows) {
-      if (!this.config.enabled) break;
-      const r = await this.organizeConversation(row.id);
-      if (r) organized++;
-      this._refreshUnorganizedCount();
+    // 先等后台这一轮跑完；_acquireCheck 在同一个同步片段里占住标志，避免两个手动请求同时开工。
+    const endCheck = await this._acquireCheck();
+    try {
+      if (!this._aiUsable()) {
+        const remaining = this._refreshUnorganizedCount();
+        return { organized: 0, remaining };
+      }
+      const rows = this.store.listAiOldCandidates({ watermark, limit: batch });
+      let organized = 0;
+      for (const row of rows) {
+        if (!this.config.enabled || !this._aiUsable()) break;
+        const r = await this.organizeConversation(row.id);
+        if (r) organized++;
+        this._refreshUnorganizedCount();
+        if (!r && this._lastFailTransient) break;
+      }
+      return { organized, remaining: this._refreshUnorganizedCount() };
+    } finally {
+      endCheck();
     }
-    return { organized, remaining: this._refreshUnorganizedCount() };
   }
 
   /**
@@ -1983,6 +2096,7 @@ module.exports = {
   NEW_PROJECT_TARGET,
   AI_PITFALL_GROUP,
   DEFAULT_OLD_BATCH,
+  AUTO_OLD_PER_TICK,
   DEFAULT_TIMEOUT_MS,
   REASONING_TIMEOUT_MS,
   HEAD_KEEP,
@@ -2009,6 +2123,7 @@ module.exports = {
   prepareTranscriptForLLM,
   isLoopbackHost,
   normalizeImportTarget,
+  isTransientAiError,
   parseLLMJson,
   parseOrganizerJson,
   deriveShortTitle,

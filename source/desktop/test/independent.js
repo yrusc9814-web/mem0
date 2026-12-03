@@ -35,7 +35,7 @@ Object.assign(process.env, {
 
 const ROOT = path.resolve(__dirname, '..');
 const { dataDir, sourceRoots, mcpToken } = require(path.join(ROOT, 'src/main/paths'));
-const { Store, MEMORY_GROUPS, ALL_SOURCES } = require(path.join(ROOT, 'src/main/db'));
+const { Store, MEMORY_GROUPS, ALL_SOURCES, AI_MAX_FAILS } = require(path.join(ROOT, 'src/main/db'));
 const { LocalIngestor, ADAPTERS } = require(path.join(ROOT, 'src/main/ingest'));
 const { startMcpServer } = require(path.join(ROOT, 'src/main/mcp'));
 const { startBridge } = require(path.join(ROOT, 'src/main/bridge'));
@@ -2246,7 +2246,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store = Store.open(v1dir);
       assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
-      assert.equal(cols.length, 21, `v1 的 10 列 + v2 的 11 列（含 summary_locked），实际 ${cols.length}`);
+      assert.equal(cols.length, 22, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count 补列，实际 ${cols.length}`);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(cols.filter((c) => c === 'project_id').length, 1);
       assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 2);
@@ -2265,7 +2265,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ps = Store.open(pdir);
       const cols = ps.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'summary').length, 1);
-      assert.equal(cols.length, 21);
+      assert.equal(cols.length, 22);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(ps.db.prepare('PRAGMA user_version').get().user_version, 2);
       ps.close();
@@ -3774,8 +3774,8 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   // =====================================================================
   {
     const {
-      AiOrganizer, AI_ENABLE_WATERMARK_KV, NEW_PROJECT_TARGET,
-      parseOrganizerJson, splitPastedTextToDrafts,
+      AiOrganizer, AI_ENABLE_WATERMARK_KV, NEW_PROJECT_TARGET, AUTO_OLD_PER_TICK,
+      isTransientAiError, parseOrganizerJson, splitPastedTextToDrafts,
     } = require(path.join(ROOT, 'src/main/ai-organizer'));
 
     const aiReply = (over = {}) => ({
@@ -3907,7 +3907,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ids = [];
       for (let i = 0; i < 3; i++) ids.push(addConv(store, `old-${i}`, [`旧问题${i}`, `旧回答${i}`], base + i * 1000).id);
       const now = base + 100_000;
-      const org = makeOrg(store, { now: () => now });
+      const org = makeOrg(store, { now: () => now, autoOldPerTick: 0 });
       enable(org);
       assert.equal(org.getPublicState().unorganizedCount, 3);
       assert.equal(store.getKv(AI_ENABLE_WATERMARK_KV), String(now));
@@ -3951,6 +3951,197 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(org.getPublicState().enabled, false);
       responder = () => aiReply();
       store.close();
+    });
+
+    await t('2h 自动旧会话', '没有新会话时 checkNow 一轮自动整理 5 个旧会话（7 个剩 2）', async () => {
+      const store = freshStore();
+      const base = 1_700_000_300_000;
+      const ids = [];
+      for (let i = 0; i < 7; i++) ids.push(addConv(store, `auto-old-${i}`, [`自动问题${i}`, `自动回答${i}`], base + i * 1000).id);
+      const now = base + 200_000;
+      const org = makeOrg(store, { now: () => now });
+      enable(org);
+      assert.equal(AUTO_OLD_PER_TICK, 5);
+      assert.equal(org.autoOldPerTick, 5, '默认每轮 5 个');
+      assert.equal(org.getPublicState().unorganizedCount, 7);
+
+      responder = () => aiReply({ summary: '自动旧会话摘要' });
+      const n0 = requests.length;
+      assert.equal(await org.checkNow(), 5, '一轮自动整理 5 个旧会话');
+      assert.equal(requests.length, n0 + 5);
+      assert.equal(org.getPublicState().unorganizedCount, 2, '7 个旧会话一轮后剩 2 个');
+      for (const id of ids.slice(0, 5)) {
+        const row = store.getConversation(id, { limit: 1 });
+        assert.equal(row.ai_organized_at, now);
+        assert.equal(Number(row.ai_fail_count), 0);
+      }
+      for (const id of ids.slice(5)) assert.equal(store.getConversation(id, { limit: 1 }).ai_organized_at, null);
+      store.close();
+    });
+
+    await t('2h 自动旧会话', '有新会话待整理的那一轮不碰旧会话', async () => {
+      const store = freshStore();
+      const base = 1_700_000_400_000;
+      let now = base + 100_000;
+      const org = makeOrg(store, { now: () => now });
+      enable(org);
+      const old = addConv(store, 'old-b', ['旧问题', '旧回答'], base);
+      const freshConv = addConv(store, 'new-b', ['新问题', '新回答'], now + 50);
+      now += 200; // 新会话停更满 100ms，进入本轮候选
+      responder = () => aiReply({ summary: '新会话摘要' });
+      const n0 = requests.length;
+      assert.equal(await org.checkNow(), 1);
+      assert.equal(requests.length, n0 + 1, '本轮只整理新会话');
+      assert.equal(store.getConversation(freshConv.id, { limit: 1 }).ai_organized_at, now);
+      assert.equal(store.getConversation(old.id, { limit: 1 }).ai_organized_at, null, '旧会话本轮不动');
+      assert.equal(org.getPublicState().unorganizedCount, 1);
+      store.close();
+    });
+
+    await t('2h 自动旧会话', '非 JSON 连续 3 次后跳过，后面的旧会话能整理；成功后计数清零', async () => {
+      assert.equal(AI_MAX_FAILS, 3, '失败上限常量为 3');
+      const store = freshStore();
+      const base = 1_700_000_500_000;
+      const bad = addConv(store, 'fail-old', ['坏会话问题', '坏会话回答'], base);
+      const after1 = addConv(store, 'after-old-1', ['后续问题一', '后续回答一'], base + 1000);
+      const after2 = addConv(store, 'after-old-2', ['后续问题二', '后续回答二'], base + 2000);
+      const now = base + 100_000;
+      const org = makeOrg(store, { now: () => now, autoOldPerTick: 1 });
+      enable(org);
+      assert.equal(org.getPublicState().unorganizedCount, 3);
+      const before = store.getConversation(bad.id, { limit: 1 });
+      responder = (body) => (JSON.stringify(body).includes('坏会话问题') ? '这不是合法 JSON' : aiReply({ summary: '后续整理成功' }));
+      const n0 = requests.length;
+      for (let i = 0; i < 3; i++) {
+        assert.equal(await org.checkNow(), 0, `第 ${i + 1} 次失败`);
+      }
+      assert.equal(requests.length, n0 + 3, '失败未满 3 次时每轮只重试排在最前的坏会话');
+      const badRow = store.getConversation(bad.id, { limit: 1 });
+      assert.equal(Number(badRow.ai_fail_count), 3, '会话自身失败累计 3 次');
+      assert.equal(badRow.ai_organized_at, null);
+      assert.equal(badRow.updated_at, before.updated_at, '失败计数不改 updated_at');
+      assert.equal(badRow.title, before.title, '失败计数不改会话内容');
+      assert.equal(org.getPublicState().unorganizedCount, 2, '失败满 3 次不再计入待整理数');
+      assert.equal(await org.checkNow(), 1, '跳过坏会话，整理后面的旧会话');
+      const row1 = store.getConversation(after1.id, { limit: 1 });
+      assert.equal(row1.ai_organized_at, now);
+      assert.equal(Number(row1.ai_fail_count), 0);
+      assert.equal(await org.checkNow(), 1);
+      assert.equal(store.getConversation(after2.id, { limit: 1 }).ai_organized_at, now);
+      assert.equal(org.getPublicState().unorganizedCount, 0, '坏会话不再阻塞队列');
+      store.close();
+
+      // 失败 1 次后成功：ai_fail_count 清零
+      const resetStore = freshStore();
+      const resetBase = base + 50_000;
+      const flaky = addConv(resetStore, 'flaky-old', ['偶发失败问题', '偶发失败回答'], resetBase);
+      const resetOrg = makeOrg(resetStore, { now: () => resetBase + 100_000 });
+      enable(resetOrg);
+      let attempt = 0;
+      responder = () => (++attempt === 1 ? '不是 JSON' : aiReply({ summary: '重试成功' }));
+      const m0 = requests.length;
+      assert.equal(await resetOrg.checkNow(), 0);
+      assert.equal(Number(resetStore.getConversation(flaky.id, { limit: 1 }).ai_fail_count), 1);
+      assert.equal(await resetOrg.checkNow(), 1);
+      const fixed = resetStore.getConversation(flaky.id, { limit: 1 });
+      assert.equal(Number(fixed.ai_fail_count), 0, '成功后失败计数清零');
+      assert.equal(fixed.ai_organized_at, resetBase + 100_000);
+      assert.equal(requests.length, m0 + 2);
+      resetStore.close();
+    });
+
+    await t('2h 自动旧会话', '失败分类与全局性失败：429/503/网络异常不计数且本轮只请求 1 次', async () => {
+      assert.equal(isTransientAiError(new Error('HTTP 429 Too Many Requests')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 503 Service Unavailable')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 401 Unauthorized')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 403 Forbidden')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 408 Request Timeout')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 500 Internal Server Error')), true);
+      assert.equal(isTransientAiError(new TypeError('fetch failed')), true);
+      assert.equal(isTransientAiError(new Error('AI 请求超时（30 秒）')), true);
+      assert.equal(isTransientAiError(new Error('HTTP 400 Bad Request: content too long')), false);
+      assert.equal(isTransientAiError(new Error('AI 接口返回错误：bad body')), false);
+
+      const cases = [
+        ['429', () => new Response('{"error":{"message":"rate limit"}}', { status: 429, headers: { 'Content-Type': 'application/json' } })],
+        ['503', () => new Response('{"error":{"message":"unavailable"}}', { status: 503, headers: { 'Content-Type': 'application/json' } })],
+        ['网络异常', () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }],
+      ];
+      for (const [label, makeResponse] of cases) {
+        const store = freshStore();
+        const base = 1_700_000_600_000;
+        const ids = [];
+        for (let i = 0; i < 3; i++) ids.push(addConv(store, `global-${label}-${i}`, [`全局问题${i}`, `全局回答${i}`], base + i * 1000).id);
+        let sent = 0;
+        const fetchImpl = async () => { sent++; return makeResponse(); };
+        const org = makeOrg(store, { now: () => base + 100_000, fetchImpl });
+        enable(org);
+        responder = () => aiReply();
+        assert.equal(await org.checkNow(), 0, label);
+        assert.equal(sent, 1, `${label}：遇到全局性失败立即停止本轮，只请求 1 次`);
+        for (const id of ids) {
+          const row = store.getConversation(id, { limit: 1 });
+          assert.equal(Number(row.ai_fail_count), 0, `${label}：全局性失败不计数`);
+          assert.equal(row.ai_organized_at, null);
+        }
+        assert.equal(org.getPublicState().unorganizedCount, 3, `${label}：待整理数不变`);
+        store.close();
+      }
+    });
+
+    await t('2h 自动旧会话', '手动 organizeOldConversations 在后台轮次进行中会等待，不重复请求同一会话', async () => {
+      const store = freshStore();
+      const base = 1_700_000_700_000;
+      addConv(store, 'wait-old-a', ['等待问题A', '等待回答A'], base);
+      addConv(store, 'wait-old-b', ['等待问题B', '等待回答B'], base + 1000);
+      let release = null;
+      let blocked = false;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const bodies = [];
+      const fetchImpl = async (url, opts) => {
+        bodies.push(JSON.parse(opts.body));
+        if (!blocked) { blocked = true; await gate; }
+        const content = JSON.stringify(aiReply({ summary: '等待测试摘要' }));
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = makeOrg(store, { now: () => base + 100_000, fetchImpl });
+      enable(org);
+      const checkPromise = org.checkNow();
+      await waitFor(() => bodies.length === 1);
+      assert.equal(org._checking, true, '后台轮次进行中');
+      let manualSettled = false;
+      const manualPromise = org.organizeOldConversations({ limit: 5 }).then((r) => { manualSettled = true; return r; });
+      await sleep(30);
+      assert.equal(manualSettled, false, '后台轮次未结束前手动整理应等待');
+      release();
+      assert.equal(await checkPromise, 2, '后台轮次整理两个旧会话');
+      assert.deepEqual(await manualPromise, { organized: 0, remaining: 0 });
+      assert.equal(bodies.length, 2, '两个旧会话各请求一次，没有被手动重复请求');
+      store.close();
+    });
+
+    await t('2h 自动旧会话', '已是 user_version=2 但缺 ai_fail_count 的旧库重开后幂等补列、数据无损', async () => {
+      const d = path.join(T, `db${storeN++}`); fs.mkdirSync(d);
+      let st = Store.open(d);
+      const conv = addConv(st, 'old-no-fail-col', ['旧库问题', '旧库回答'], 1_700_000_800_000);
+      st.close();
+      const raw = new DatabaseSync(path.join(d, 'mem0.db'));
+      raw.exec('ALTER TABLE conversations DROP COLUMN ai_fail_count');
+      assert.ok(!raw.prepare('PRAGMA table_info(conversations)').all().some((c) => c.name === 'ai_fail_count'));
+      assert.equal(raw.prepare('PRAGMA user_version').get().user_version, 2);
+      raw.close();
+      st = Store.open(d);
+      const cols = st.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
+      assert.ok(cols.includes('ai_fail_count'), '打开旧库自动补 ai_fail_count 列');
+      assert.equal(st.db.prepare('PRAGMA user_version').get().user_version, 2, '不推进 SCHEMA_VERSION');
+      assert.equal(Number(st.getConversation(conv.id, { limit: 5 }).ai_fail_count), 0, '旧行默认 0');
+      st.close();
+      st = Store.open(d); // 再开一次仍幂等
+      assert.equal(st.db.prepare('PRAGMA table_info(conversations)').all().filter((c) => c.name === 'ai_fail_count').length, 1);
+      st.close();
     });
 
     await t('2h 空闲防抖', '新会话空闲后仅请求 1 次；无新增不再请求；新增后再请求 1 次', async () => {

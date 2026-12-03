@@ -8,6 +8,8 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 
 const SCHEMA_VERSION = 2;
+/** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
+const AI_MAX_FAILS = 3;
 /** 跨设备记忆包格式版本（SPEC 2.2 第 4 点） */
 const MEMORY_PACK_VERSION = 'mem0-memory-pack-v1';
 
@@ -40,6 +42,8 @@ class Store {
     this.migrate();
     // 已升到 v2 的旧库补列（幂等）：手动改摘要/决策/下一步后的静默锁
     this.ensureColumn('conversations', 'summary_locked', 'INTEGER NOT NULL DEFAULT 0');
+    // 旧会话自动整理失败计数（幂等补列，不推进 SCHEMA_VERSION）
+    this.ensureColumn('conversations', 'ai_fail_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureMcpTables();
   }
 
@@ -503,7 +507,8 @@ class Store {
   // ---------- AI 自动整理（SPEC 3.5 / 3.6） ----------
   /**
    * 旧会话候选：启用水位线之前、尚未自动整理、且至少有 2 条消息。
-   * 后台定时器绝不自动处理这些会话，仅在用户主动「整理旧对话」时按批串行处理。
+   * 后台定时器按 AUTO_OLD_PER_TICK 小批量自动处理；用户也可手动「整理旧对话」。
+   * 连续失败满 AI_MAX_FAILS 次的会话跳过，避免永远卡在 updated_at ASC 队首。
    */
   listAiOldCandidates({ watermark, limit = 20 } = {}) {
     const wm = Number(watermark);
@@ -514,16 +519,28 @@ class Store {
       ai_organized_at, ai_msg_watermark
       FROM conversations
       WHERE updated_at < ? AND ai_organized_at IS NULL AND message_count >= 2
-      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, n);
+        AND ai_fail_count < ?
+      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, AI_MAX_FAILS, n);
   }
 
-  /** 旧会话未整理条数（只统计，不触发任何请求）。 */
+  /** 旧会话未整理条数（只统计，不触发任何请求；失败满上限的不再计入）。 */
   countAiOldCandidates(watermark) {
     const wm = Number(watermark);
     if (!Number.isFinite(wm)) return 0;
     const row = this.db.prepare(`SELECT COUNT(*) AS n FROM conversations
-      WHERE updated_at < ? AND ai_organized_at IS NULL AND message_count >= 2`).get(wm);
+      WHERE updated_at < ? AND ai_organized_at IS NULL AND message_count >= 2
+        AND ai_fail_count < ?`).get(wm, AI_MAX_FAILS);
     return Number(row && row.n) || 0;
+  }
+
+  /**
+   * 旧会话整理失败 +1（只加计数，绝不改 updated_at 或会话内容）。
+   * 达到 AI_MAX_FAILS 后由候选查询跳过；成功写入时 applyAiOrganization 清零。
+   */
+  bumpAiFailCount(id) {
+    if (!id) return 0;
+    const r = this.db.prepare('UPDATE conversations SET ai_fail_count = ai_fail_count + 1 WHERE id = ?').run(id);
+    return Number(r && r.changes) || 0;
   }
 
   /**
@@ -588,7 +605,12 @@ class Store {
           if (proj) { sets.push('project_id = ?'); args.push(proj.id); }
         }
       }
-      if (aiOrganizedAt !== undefined) { sets.push('ai_organized_at = ?'); args.push(Number(aiOrganizedAt) || 0); }
+      if (aiOrganizedAt !== undefined) {
+        sets.push('ai_organized_at = ?');
+        args.push(Number(aiOrganizedAt) || 0);
+        // 整理成功：清空失败计数（坏会话下一轮重新从队首开始）
+        sets.push('ai_fail_count = 0');
+      }
       if (aiMsgWatermark !== undefined) { sets.push('ai_msg_watermark = ?'); args.push(Number(aiMsgWatermark) || 0); }
       if (sets.length) this.db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...args, id);
       const row = this.db.prepare(`SELECT id, source, title, original_title, url, workspace, created_at, updated_at, message_count,
@@ -1223,4 +1245,4 @@ function projectRow(r) {
   };
 }
 
-module.exports = { Store, MEMORY_GROUPS, LOCAL_SOURCES, WEB_SOURCES, ALL_SOURCES, hash, localDay };
+module.exports = { Store, MEMORY_GROUPS, LOCAL_SOURCES, WEB_SOURCES, ALL_SOURCES, AI_MAX_FAILS, hash, localDay };
