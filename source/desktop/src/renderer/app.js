@@ -669,6 +669,28 @@ function renderLocalSources() {
   fill($('#local-sources'), ...rows);
 }
 
+/** 菜单按视口夹取（memory.js 的「获取模型」长列表用）：窗口矮时向上翻，内容自身滚动 */
+function fitMenuToWindow(pop, anchor) {
+  if (!pop || !pop.isConnected) return;
+  const margin = 12; const gap = 6;
+  const a = anchor.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const width = Math.max(200, Math.min(a.width, vw - margin * 2));
+  const below = vh - margin - (a.bottom + gap);
+  const above = a.top - gap - margin;
+  let height; let top;
+  if (below >= 160 || below >= above) { height = Math.min(460, below); top = a.bottom + gap; }
+  else { height = Math.min(460, above); top = a.top - gap - height; }
+  height = Math.max(96, Math.min(height, vh - margin * 2));
+  pop.style.position = 'fixed';
+  pop.style.right = 'auto';
+  pop.style.bottom = 'auto';
+  pop.style.left = `${Math.max(margin, Math.min(a.left, vw - margin - width))}px`;
+  pop.style.top = `${Math.max(margin, Math.min(top, vh - margin - height))}px`;
+  pop.style.width = `${width}px`;
+  pop.style.maxHeight = `${height}px`;
+}
 /** 帮助浮层定位：返回视口坐标，水平与垂直都夹在窗口内，下方放不下时翻到上方 */
 function fitPopover(anchor, size, viewport, margin = 12) {
   const w = size.width || 0; const h = size.height || 0;

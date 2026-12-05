@@ -1,6 +1,6 @@
 'use strict';
 /* global mem0, icon, h, $, $$, state, av, srcName, nf, shortTime, fullTime, highlight, renderBody, flashCopied,
-   show, openConversation, renderAll, renderList, query, openPops, closePop */
+   show, openConversation, renderAll, renderList, query, openPops, closePop, fitMenuToWindow */
 /**
  * mem0 0.6.0：记忆页、推进事项、记录页事项/备注、首页「正在推进」、设置页 AI 自动整理。
  * 全部数据经 window.mem0.* 异步 IPC 读写 SQLite；不含任何演示数据（空库就是 0 卡 0 事项）。
@@ -50,29 +50,6 @@
       undoFn ? h('button', { class: 'toast-undo', type: 'button', onclick: () => { clearTimeout(toastTimer); el.remove(); undoFn(); } }, '撤销') : null);
     document.body.append(el);
     toastTimer = setTimeout(() => el.remove(), undoFn ? 5000 : 2200);
-  }
-
-  /** 菜单按视口夹取：窄/矮窗口下列表不顶出窗口，高度不够就向上翻，内容自身滚动 */
-  function fitFixedMenu(pop, anchor) {
-    if (!pop || !pop.isConnected) return;
-    const margin = 12; const gap = 6;
-    const a = anchor.getBoundingClientRect();
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    const width = Math.max(200, Math.min(a.width, vw - margin * 2));
-    const below = vh - margin - (a.bottom + gap);
-    const above = a.top - gap - margin;
-    let height; let top;
-    if (below >= 160 || below >= above) { height = Math.min(460, below); top = a.bottom + gap; }
-    else { height = Math.min(460, above); top = a.top - gap - height; }
-    height = Math.max(96, Math.min(height, vh - margin * 2));
-    pop.style.position = 'fixed';
-    pop.style.right = 'auto';
-    pop.style.bottom = 'auto';
-    pop.style.left = `${Math.max(margin, Math.min(a.left, vw - margin - width))}px`;
-    pop.style.top = `${Math.max(margin, Math.min(top, vh - margin - height))}px`;
-    pop.style.width = `${width}px`;
-    pop.style.maxHeight = `${height}px`;
   }
 
   /** 点外部 / Esc 关闭的小浮层（复用 app.js 的 openPops）；place 用于需要按视口夹取的菜单 */
@@ -1017,7 +994,7 @@
       h('div', { class: 'pop-inline-input' }, modelFilter), modelList);
     const fetchBtn = h('button', { class: 'btn ai-fetch-btn', type: 'button', disabled: aiDraft.modelsLoading }, aiDraft.modelsLoading ? '获取中…' : '获取模型');
     const modelWrap = h('div', { class: 'ai-model-wrap' }, modelIn, fetchBtn, modelPop);
-    const modelCtl = popover(modelWrap, modelPop, fitFixedMenu);
+    const modelCtl = popover(modelWrap, modelPop, fitMenuToWindow);
     const pickModel = (m) => {
       const id = String((m && m.id) || '').trim();
       if (!id) return;
