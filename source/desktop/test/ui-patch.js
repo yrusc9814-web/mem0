@@ -57,6 +57,68 @@ async function waitFor(cond, timeoutMs = 2000, intervalMs = 10) {
 }
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 
+// ---------- T6：.mi 菜单行结构静态扫描 ----------
+// 菜单行固定 3 个子元素（勾选 / 图标占位 / 文字），必须与 style.css 的 3 列网格一致。
+// 这里不依赖浏览器：扫描所有 `h('button', { class: '... mi ...' }, ...)` 生成点，数顶层子元素个数。
+function matchParenAt(src, start) {
+  let depth = 0; let quote = null; let tpl = 0; let i = start;
+  while (i < src.length) {
+    const c = src[i]; const n = src[i + 1];
+    if (quote) {
+      if (c === '\\') { i += 2; continue; }
+      if (quote === '`' && c === '$' && n === '{') { tpl++; i += 2; continue; }
+      if (quote === '`' && c === '}' && tpl) { tpl--; i++; continue; }
+      if (c === quote && !tpl) quote = null;
+      i++; continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; i++; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+    i++;
+  }
+  return -1;
+}
+function topLevelArgs(src, from, to) {
+  const out = []; let start = from; let depth = 0; let quote = null; let tpl = 0;
+  for (let i = from; i < to; i++) {
+    const c = src[i]; const n = src[i + 1];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (quote === '`' && c === '$' && n === '{') { tpl++; i++; continue; }
+      if (quote === '`' && c === '}' && tpl) { tpl--; continue; }
+      if (c === quote && !tpl) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (c === ',' && depth === 0) { out.push(src.slice(start, i).trim()); start = i + 1; }
+  }
+  const last = src.slice(start, to).trim(); if (last) out.push(last);
+  return out.filter(Boolean);
+}
+function miRowGenerators() {
+  const dir = path.join(ROOT, 'src/renderer');
+  const rows = [];
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    const re = /class\s*:\s*(?:`([^`]*)`|'([^']*)'|"([^"]*)")/g;
+    let m;
+    while ((m = re.exec(src))) {
+      const raw = (m[1] || m[2] || m[3] || '').replace(/\$\{[^}]*\}/g, ' ');
+      if (!raw.split(/\s+/).includes('mi')) continue; // 只认 class="... mi ..."，不认 mi-main
+      const hAt = src.lastIndexOf("h('button'", m.index);
+      if (hAt < 0 || src.slice(hAt, m.index).includes(';')) continue;
+      const open = src.indexOf('(', hAt);
+      const close = matchParenAt(src, open);
+      if (close < 0) continue;
+      const args = topLevelArgs(src, open + 1, close);
+      rows.push({ file: `src/renderer/${f}`, line: src.slice(0, m.index).split('\n').length, children: Math.max(0, args.length - 2) });
+    }
+  }
+  return rows;
+}
+
 // ======================================================================
 // 假 Electron
 // ======================================================================
@@ -1238,6 +1300,39 @@ const W = PANEL_WIDTH + INSET * 2;
       assert.doesNotMatch(js, /insertAdjacentHTML/, `${f} 含 insertAdjacentHTML`);
       assert.doesNotMatch(js, /setAttribute\(\s*['"]style/, `${f} 用 setAttribute 设置 style`);
     }
+  });
+
+  await test('T6：.mi 菜单行子元素数量与 CSS 网格列数一致（3 列：勾选 / 图标 / 文字）', () => {
+    const style = read('src/renderer/style.css');
+    const clean = read('src/renderer/memory-clean.css');
+    const base = /\.mi\s*\{([^}]*)\}/.exec(style);
+    assert.ok(base, 'style.css 应有 .mi 基础规则');
+    const cols = (() => {
+      const m = /grid-template-columns\s*:\s*([^;}]+)/.exec(base[1]);
+      assert.ok(m, '.mi 必须使用 grid-template-columns');
+      const v = m[1].trim();
+      let depth = 0; let n = 0; let tok = false;
+      for (const c of v) {
+        if (c === '(') depth++; else if (c === ')') depth--;
+        if (/\s/.test(c) && depth === 0) { if (tok) { n++; tok = false; } continue; }
+        tok = true;
+      }
+      return n + (tok ? 1 : 0);
+    })();
+    assert.equal(cols, 3, `.mi 必须是 3 列网格，实际 ${cols}`);
+    // 任何局部选择器都不得再改 .mi 的列数（防止 .ai-model-list .mi 式的局部补丁回归）
+    for (const [f, src] of [['style.css', style], ['memory-clean.css', clean]]) {
+      const ruleRe = /([^{}]+)\{([^}]*)\}/g;
+      let r;
+      while ((r = ruleRe.exec(src))) {
+        const sel = r[1].trim().replace(/\s+/g, ' ');
+        if (!/(^|[\s,>+~])\.mi(?![\w-])/.test(sel) || sel === '.mi') continue;
+        assert.doesNotMatch(r[2], /grid-template-columns/, `${f} 的 ${sel} 不得局部改 .mi 列数`);
+      }
+    }
+    const rows = miRowGenerators();
+    assert.ok(rows.length >= 3, `.mi 生成点扫描结果异常（${rows.length}）`);
+    for (const row of rows) assert.equal(row.children, 3, `${row.file}:${row.line} 的 .mi 行必须固定 3 个子元素（含空 .lg-ico 占位），实际 ${row.children}`);
   });
 
   // ======================================================================
