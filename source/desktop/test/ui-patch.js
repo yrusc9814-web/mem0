@@ -1915,6 +1915,38 @@ const W = PANEL_WIDTH + INSET * 2;
     assertNoBadText('记忆页分组视图');
   });
 
+  await test('记忆页删除后撤销：恢复参数带 superseded / sortOrder / createdAt', async () => {
+    const card = {
+      id: 'm-del', group: '个人与职业背景', title: '待删卡片', body: '正文v2', tags: ['标签'], sourceIds: ['conv-9'],
+      originLabel: '手动录入', superseded: '旧版v1', sortOrder: 7, createdAt: 1_700_000_000_123, updatedAt: 1_700_000_001_000,
+    };
+    setFullState({ memories: [card] });
+    A.ctx.mem0.deleteMemory = async (id) => {
+      assert.equal(id, 'm-del');
+      return { ...card, memory: { ...card }, state: baseState({ memories: [] }) };
+    };
+    let restored = null;
+    A.ctx.mem0.saveMemory = async (payload) => {
+      restored = payload;
+      return { ...payload, state: baseState({ memories: [card] }) };
+    };
+    A.ev('window.mem0Ext.openMemory({ type: "group", id: "个人与职业背景" })');
+    const del = A.byClass(A.el('mem-track'), 'card-act-btn').find((b) => b.attrs.title === '删除');
+    assert.ok(del, '卡片应有删除按钮');
+    await del.click();
+    await tick();
+    const undo = A.byClass(A.ctx.document.body, 'toast-undo');
+    assert.equal(undo.length, 1, '删除后应出现撤销按钮');
+    await undo[0].click();
+    await tick();
+    assert.ok(restored, '撤销应调用 saveMemory');
+    assert.equal(restored.id, 'm-del');
+    assert.equal(restored.superseded, '旧版v1', '撤销必须带回删除前的旧版正文');
+    assert.equal(restored.sortOrder, 7, '撤销必须带回删除前的排序');
+    assert.equal(restored.createdAt, 1_700_000_000_123, '撤销必须带回删除前的创建时间');
+    assertNoBadText('记忆页删除撤销');
+  });
+
   await test('推进事项详情：收起态只有汇总条、无 mini-list；展开态行数等于 list 条数', async () => {
     const rows = [
       { id: 'c1', source: 'claude-code', title: '会话甲', updated_at: 1_700_000_000_000 },

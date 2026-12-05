@@ -858,15 +858,22 @@ class Store {
   /**
    * 新建或更新卡片（id 不存在时按给定 id 插入，供删除后的「撤销」原位恢复）。
    * 新卡 sort_order 追加到分组末尾；JSON 列统一以数组入参、数组出参。
+   * superseded 区分「没传」与「显式传空」：
+   *   - 没传且正文真的变了：把库内原 body 存为 superseded（与 importMemories 规则一致）；
+   *   - 没传且只改标签/标题：保留库内原 superseded；
+   *   - 显式传入（含空串，撤销恢复时用）：以调用方为准。
+   * sortOrder / createdAt 只在插入时生效，供删除后的撤销原样恢复。
    */
-  saveMemory({ id, group, title, body = '', tags = [], sourceIds = [], originLabel = '手动录入', superseded = '' } = {}) {
+  saveMemory({ id, group, title, body = '', tags = [], sourceIds = [], originLabel = '手动录入', superseded, sortOrder, createdAt } = {}) {
     if (!MEMORY_GROUPS.includes(group)) throw new Error(`unknown memory group: ${group}`);
     const name = String(title == null ? '' : title).trim();
     if (!name) throw new Error('memory title required');
     const tagsJson = JSON.stringify(normalizeList(tags));
     const sourceJson = JSON.stringify(normalizeList(sourceIds));
     const label = String(originLabel || '手动录入');
-    const oldBody = String(superseded || '');
+    const nextBody = String(body == null ? '' : body);
+    const explicitSuperseded = superseded !== undefined;
+    const supersededValue = explicitSuperseded ? String(superseded || '') : '';
     const now = Date.now();
     return this.tx(() => {
       const existing = id ? this.db.prepare(`SELECT ${MEMORY_COLS} FROM memories WHERE id = ?`).get(id) : null;
@@ -875,16 +882,24 @@ class Store {
         const order = moved
           ? this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n
           : existing.sort_order;
+        const oldSuperseded = explicitSuperseded
+          ? supersededValue
+          : (nextBody !== existing.body ? String(existing.body || '') : String(existing.superseded || ''));
         this.db.prepare(`UPDATE memories SET group_name = ?, title = ?, body = ?, tags_json = ?, source_ids_json = ?,
           origin_label = ?, superseded = ?, sort_order = ?, updated_at = ? WHERE id = ?`)
-          .run(group, name, String(body == null ? '' : body), tagsJson, sourceJson, label, oldBody, order, now, id);
+          .run(group, name, nextBody, tagsJson, sourceJson, label, oldSuperseded, order, now, id);
         return this.getMemory(id);
       }
       const newId = id || crypto.randomUUID();
-      const order = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n;
+      const order = Number.isFinite(Number(sortOrder)) && sortOrder !== null && sortOrder !== ''
+        ? Math.trunc(Number(sortOrder))
+        : this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n;
+      const created = Number.isFinite(Number(createdAt)) && createdAt !== null && createdAt !== ''
+        ? Number(createdAt)
+        : now;
       this.db.prepare(`INSERT INTO memories(id, group_name, title, body, tags_json, source_ids_json, origin_label,
         superseded, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(newId, group, name, String(body == null ? '' : body), tagsJson, sourceJson, label, oldBody, order, now, now);
+        .run(newId, group, name, nextBody, tagsJson, sourceJson, label, supersededValue, order, created, now);
       return this.getMemory(newId);
     });
   }

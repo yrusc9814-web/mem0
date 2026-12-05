@@ -2315,6 +2315,35 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.close();
     });
 
+    await t('2d 记忆卡', 'saveMemory：只改标签保留 superseded，正文变化记旧正文，删除后按原顺序/时间撤销', () => {
+      const s = freshStore();
+      const g = '踩坑与经验库';
+      const card = s.saveMemory({ group: g, title: '旧版卡片', body: 'v2', tags: ['旧'], sourceIds: ['c1'], superseded: 'v1' });
+      const tagOnly = s.saveMemory({ id: card.id, group: g, title: card.title, body: 'v2', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.deepEqual(tagOnly.tags, ['新标签']);
+      assert.equal(tagOnly.superseded, 'v1', '只改标签不得丢掉库内旧版正文');
+      const titleOnly = s.saveMemory({ id: card.id, group: g, title: '只改标题', body: 'v2', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.equal(titleOnly.superseded, 'v1', '只改标题不得丢掉库内旧版正文');
+      const bodyChanged = s.saveMemory({ id: card.id, group: g, title: titleOnly.title, body: 'v3', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.equal(bodyChanged.superseded, 'v2', '正文变化且调用方没传 superseded 时，应把库内原正文存为旧版');
+      const explicitEmpty = s.saveMemory({ id: card.id, group: g, title: bodyChanged.title, body: 'v4', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel, superseded: '' });
+      assert.equal(explicitEmpty.superseded, '', '显式传空应清空旧版，供撤销恢复原样');
+      const beforeDelete = s.saveMemory({ id: card.id, group: g, title: bodyChanged.title, body: 'v4', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel, superseded: 'v3' });
+      s.saveMemory({ group: g, title: '占位卡', body: 'x' });
+      const snapshot = s.deleteMemory(card.id);
+      assert.equal(snapshot.superseded, 'v3');
+      const restored = s.saveMemory({
+        id: snapshot.id, group: snapshot.group, title: snapshot.title, body: snapshot.body, tags: snapshot.tags,
+        sourceIds: snapshot.sourceIds, originLabel: snapshot.originLabel, superseded: snapshot.superseded,
+        sortOrder: snapshot.sortOrder, createdAt: snapshot.createdAt,
+      });
+      assert.equal(restored.superseded, beforeDelete.superseded, '撤销后旧版正文应恢复');
+      assert.equal(restored.sortOrder, beforeDelete.sortOrder, '撤销后排序应恢复');
+      assert.equal(restored.createdAt, beforeDelete.createdAt, '撤销后创建时间应恢复');
+      assert.deepEqual(s.listMemories({ group: g }).map((m) => m.title), ['只改标题', '占位卡'], '撤销应回到原位置而不是追加到末尾');
+      s.close();
+    });
+
     await t('2d 记忆卡', 'memories_fts 触发器：插入可命中，更新后旧词失效、新词命中，删除后清空', () => {
       const s = freshStore();
       const card = s.saveMemory({ group: '踩坑与经验库', title: 'Electron 打包签名', body: 'Windows 代码签名证书过期', tags: ['Electron'] });
