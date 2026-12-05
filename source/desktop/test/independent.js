@@ -4324,6 +4324,47 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store.close();
     });
 
+    await t('2h 校验', '空 JSON / 字段名拼错 / 类型不对算失败：不写结果不推水位；最小合法结果成功', async () => {
+      const store = freshStore();
+      const base = 1_700_000_650_000;
+      const conv = addConv(store, 'validate-json', ['校验问题', '校验回答'], base);
+      const org = makeOrg(store, { now: () => base + 1000 });
+      enable(org);
+      const before = store.getConversation(conv.id, { limit: 5 });
+      const n0 = requests.length;
+      const failOnce = async (payload, expected) => {
+        responder = () => payload;
+        assert.equal(await org.organizeConversation(conv.id), null);
+        const row = store.getConversation(conv.id, { limit: 5 });
+        assert.equal(row.ai_msg_watermark, 0, '失败不得推进水位');
+        assert.equal(row.ai_organized_at, null, '失败不得标记已整理');
+        assert.equal(Number(row.ai_fail_count), expected, '会话自身失败应计数');
+        assert.equal(row.title, before.title, '失败不得改标题');
+        assert.equal(row.summary, before.summary, '失败不得写摘要');
+        assert.equal(row.decisions_json, before.decisions_json, '失败不得写结论');
+        assert.equal(row.next_step, before.next_step, '失败不得写待办');
+        assert.equal(store.listProjects({ includeArchived: true }).length, 0, '失败不得合并/新建事项');
+        assert.equal(store.listMemories({ group: '踩坑与经验库' }).length, 0, '失败不得写踩坑卡');
+        if (expected < 3) {
+          assert.ok(store.listAiIdleCandidates({ watermark: 0, idleBefore: base + 1000 }).some((c) => c.id === conv.id), '失败未满 3 次时仍在候选里可重试');
+        }
+      };
+      await failOnce('{}', 1);
+      await failOnce({ sumary: '字段名拼错', decisions: [] }, 2);
+      await failOnce({ summary: '类型不对', decisions: 'not-array' }, 3);
+
+      responder = () => ({ summary: '最小合法摘要', decisions: [] });
+      const r = await org.organizeConversation(conv.id);
+      assert.ok(r, '只有摘要、数组为空应视为成功');
+      const row = store.getConversation(conv.id, { limit: 5 });
+      assert.equal(row.summary, '最小合法摘要');
+      assert.equal(row.ai_msg_watermark, 2, '合法结果应推进水位');
+      assert.equal(row.ai_organized_at, base + 1000);
+      assert.equal(Number(row.ai_fail_count), 0, '成功后失败计数清零');
+      assert.equal(requests.length, n0 + 4);
+      store.close();
+    });
+
     await t('2h 红线', '锁定会话：标题/事项与事项字段均不变，其它分组卡片被硬拦截', async () => {
       const store = freshStore();
       const base = 1_700_000_400_000;
