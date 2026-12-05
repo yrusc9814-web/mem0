@@ -148,8 +148,8 @@
         if (r && r.project) updateMeta(conv, { projectId: r.project.id }, `已新建并归入「${name}」`);
       } }, '新建')));
     const ctl = popover(wrap, pop);
-    wrap.append(h('button', { class: `meta-chip ${p ? '' : 'empty'}`, type: 'button', title: '归入推进事项', onclick: () => ctl.toggle() },
-      icon('folder'), p ? p.name : '归入事项', icon('down', 'chev-d')), pop);
+    wrap.append(h('button', { class: `meta-chip ${p ? '' : 'empty'}`, type: 'button', title: p ? `归入推进事项：${p.name}` : '归入推进事项', onclick: () => ctl.toggle() },
+      icon('folder'), h('span', { class: 'meta-chip-txt' }, p ? p.name : '归入事项'), icon('down', 'chev-d')), pop);
     return wrap;
   }
 
