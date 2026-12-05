@@ -19,6 +19,10 @@ export const MAX_BUFFERED = 8 * 1024 * 1024;
 const BUFFER_POLL_MS = 50;
 const QUEUE_INDEX = 'qidx';
 const LEGACY_QUEUE = 'queue';
+/** 桌面端拒绝写入时给用户看的中文原因（ok:false 不删队列，等下次重连/采集再试） */
+const ACK_ERROR_TEXT = {
+  too_large: '这段会话太长，桌面端暂时存不下，原内容已保留在扩展里',
+};
 
 const queueKey = (conv) => `q:${conv.platform}:${conv.externalId}`;
 export const snapshotBytes = (conv) => JSON.stringify(conv).length * 2;
@@ -288,7 +292,7 @@ export class BridgeClient {
           });
         } else {
           this.latestPending.delete(key);
-          this.lastError = msg.error;
+          this.lastError = ACK_ERROR_TEXT[msg.error] || msg.error;
         }
       } finally {
         this.settle(sent);

@@ -5056,6 +5056,29 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         const cl = await c.closed(5000); assert.equal(cl && cl.code, 1009);
         const d = await open(); d.send(hello({ token })); assert.equal((await d.next()).type, 'welcome'); d.ws.close();
       });
+      await t('4 bridge', 'upsert 超限不截断：>5000 条 / 单条 >500000 字拒绝且库里无半截写入', async () => {
+        const c = await open(); c.send(hello({ token })); assert.equal((await c.next()).type, 'welcome');
+        const mk = (externalId, count, len) => ({
+          platform: 'chatgpt', externalId,
+          messages: Array.from({ length: count }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: len ? 'x'.repeat(len) : `m${i}` })),
+        });
+        const rowOf = (externalId) => store.db.prepare("SELECT message_count FROM conversations WHERE source='chatgpt-web' AND external_id=?").get(externalId);
+
+        c.send({ type: 'upsert', reqId: 201, conversation: mk('limit-5000', 5000, 0) });
+        let a = await c.next(); assert.equal(a.ok, true, JSON.stringify(a)); assert.equal(rowOf('limit-5000').message_count, 5000);
+
+        c.send({ type: 'upsert', reqId: 202, conversation: mk('limit-5001', 5001, 0) });
+        a = await c.next(); assert.equal(a.ok, false); assert.equal(a.error, 'too_large'); assert.equal(a.count, 5001); assert.equal(a.maxLength, 5);
+        assert.equal(rowOf('limit-5001'), undefined, '超限请求不得写库');
+
+        c.send({ type: 'upsert', reqId: 203, conversation: mk('limit-char-ok', 1, 500000) });
+        a = await c.next(); assert.equal(a.ok, true, JSON.stringify(a)); assert.equal(rowOf('limit-char-ok').message_count, 1);
+
+        c.send({ type: 'upsert', reqId: 204, conversation: mk('limit-char-bad', 1, 500001) });
+        a = await c.next(); assert.equal(a.ok, false); assert.equal(a.error, 'too_large'); assert.equal(a.count, 1); assert.equal(a.maxLength, 500001);
+        assert.equal(rowOf('limit-char-bad'), undefined, '超长正文不得截断入库');
+        c.ws.close();
+      });
       await t('4 bridge', '10 秒未认证自动断开', async () => {
         const c = await open();
         const cl = await c.closed(11_500); assert.equal(cl && cl.code, 4001);

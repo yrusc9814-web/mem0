@@ -234,4 +234,27 @@ await T('替换连接只清理属于旧 socket 的条目，不误清其它 socke
   c.ws = null;
 }
 
+// ---------- 桌面端拒绝 too_large：保留原快照、中文提示、不快速自动重发 ----------
+await T('ack ok:false too_large：快照留在队列、lastError 中文直白、不立即重发', async () => {
+  const storage = memStorage({ token: 't' });
+  const c = new BridgeClient({ WebSocket: IdleWS, storage });
+  await c.ready;
+  c.state = 'connected';
+  const frames = [];
+  const ws = { readyState: 1, bufferedAmount: 0, send: (d) => frames.push(JSON.parse(d)), close() {} };
+  c.ws = ws;
+  await c.enqueue(conv('too-big', 1));
+  assert.equal(frames.length, 1);
+  await c.onMessage(ws, JSON.stringify({ type: 'ack', reqId: frames[0].reqId, ok: false, error: 'too_large', count: 5001, maxLength: 10 }));
+  assert.ok(storage.mem[qkey('too-big')], 'ok:false 不得删除队列里的原快照');
+  assert.equal(storage.mem.qidx[qkey('too-big')].capturedAt, 1);
+  assert.equal(c.lastError, '这段会话太长，桌面端暂时存不下，原内容已保留在扩展里');
+  await wait(120);
+  assert.equal(frames.length, 1, '不应在 ack 失败后立即自动重发');
+  await c.flush();
+  assert.equal(frames.length, 2, '下次正常补发时才重试');
+  c.ws = null;
+  c.cleanupSocket(ws);
+});
+
 console.log(`✓ 补发批次 ${pass}/${pass}`);
