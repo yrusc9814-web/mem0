@@ -670,18 +670,19 @@ function renderLocalSources() {
 }
 
 /** 菜单按视口夹取（memory.js 的「获取模型」长列表用）：窗口矮时向上翻，内容自身滚动 */
-function fitMenuToWindow(pop, anchor) {
+function fitMenuToWindow(pop, anchor, opts) {
   if (!pop || !pop.isConnected) return;
   const margin = 12; const gap = 6;
   const a = anchor.getBoundingClientRect();
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-  const width = Math.max(200, Math.min(a.width, vw - margin * 2));
+  const width = Math.max(200, Math.min(opts && opts.width ? opts.width : a.width, vw - margin * 2));
+  const maxHeight = (opts && opts.maxHeight) || 460;
   const below = vh - margin - (a.bottom + gap);
   const above = a.top - gap - margin;
   let height; let top;
-  if (below >= 160 || below >= above) { height = Math.min(460, below); top = a.bottom + gap; }
-  else { height = Math.min(460, above); top = a.top - gap - height; }
+  if (below >= 160 || below >= above) { height = Math.min(maxHeight, below); top = a.bottom + gap; }
+  else { height = Math.min(maxHeight, above); top = a.top - gap - height; }
   height = Math.max(96, Math.min(height, vh - margin * 2));
   pop.style.position = 'fixed';
   pop.style.right = 'auto';
