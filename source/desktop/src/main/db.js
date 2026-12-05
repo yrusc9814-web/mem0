@@ -296,9 +296,13 @@ class Store {
     const id = hash(source, externalId);
     // capturedAt 是浏览器插件快照版本；旧版扩展不带时按原逻辑处理，不参与比较
     const snapshotAt = typeof conv.capturedAt === 'number' && Number.isFinite(conv.capturedAt) ? conv.capturedAt : null;
+    const incomplete = conv.complete === false;
     let messages = (conv.messages || []).filter((m) => m && typeof m.content === 'string' && m.content.trim());
     return this.tx(() => {
       const existing = this.db.prepare('SELECT id, title, title_locked, project_id, project_locked, stripped_blocks, original_title, snapshot_at FROM conversations WHERE id = ?').get(id);
+      // 来源文件中间有坏行：这是一份残缺快照。库里已有完整备份时整条不写（不覆盖、不截断），
+      // 等文件修好后的完整读取再更新；库里还没有时照常写入（有总比没有好）。
+      if (existing && incomplete) return { id, changed: false, added: 0, incomplete: true };
       // 旧快照后到：整条拒绝写入，绝不回退已确认的新版（比较与写入在同一事务里）
       if (existing && snapshotAt !== null && existing.snapshot_at != null && Number(existing.snapshot_at) > snapshotAt) {
         return { id, changed: false, added: 0, stale: true };
@@ -439,7 +443,7 @@ class Store {
       if (snapshotAt !== null) {
         this.db.prepare('UPDATE conversations SET snapshot_at = ? WHERE id = ?').run(snapshotAt, id);
       }
-      return { id, changed, added };
+      return incomplete ? { id, changed, added, incomplete: true } : { id, changed, added };
     });
   }
 

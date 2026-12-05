@@ -122,7 +122,6 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     write(path.join(dir, 'cc-1.jsonl'), [
       j({ type: 'summary', summary: '摘要标题' }),
       ev('user', '你好 👋🏽 emoji 测试 مرحبا 𠜎𠜱'),
-      '{"type":"user", broken',
       ev('assistant', [{ type: 'text', text: '第一块' }, { type: 'thinking', thinking: 'secret' }]),
       ev('assistant', [{ type: 'text', text: '第二块' }, { type: 'tool_use', name: 'Bash', input: { cmd: 'ls' } }]),
       ev('user', [{ type: 'tool_result', content: 'X'.repeat(10000) }]),
@@ -397,6 +396,114 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     store.close();
   }
 
+  // ---------- 第二批 01：文件中间坏行 → 不完整快照，绝不覆盖已有完整备份 ----------
+  {
+    const pd = path.join(T, 'badline-parse');
+    const put = (name, s) => {
+      const f = path.join(pd, name);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, s);
+      return f;
+    };
+    const ccLine = (text) => j({ type: 'user', sessionId: 'parse-cc', message: { role: 'user', content: text } });
+
+    await t('1 坏行', '解析器：中间坏行 complete=false 且带首处行号；末尾半行/合法噪音不算坏行（Claude/DSH）', async () => {
+      const cc = ADAPTERS['claude-code'];
+      const mid = put('cc-mid.jsonl', [ccLine('一'), '{"type":"user", broken', ccLine('二')].join('\n') + '\n');
+      const rMid = await cc.read(mid);
+      assert.equal(rMid.complete, false);
+      assert.equal(rMid.badLine, 2, '应报告第一处坏行的 1 基行号');
+      assert.deepEqual(rMid.messages.map((m) => m.content), ['一', '二'], '坏行本身仍按噪音跳过');
+
+      const rTail = await cc.read(put('cc-tail.jsonl', [ccLine('一'), '{"type":"user", broken'].join('\n')));
+      assert.notEqual(rTail.complete, false, '末尾没有换行的半行写入不算坏文件');
+      assert.equal(rTail.badLine, undefined);
+      const rTailNl = await cc.read(put('cc-tail-nl.jsonl', [ccLine('一'), '{"type":"user", broken'].join('\n') + '\n'));
+      assert.notEqual(rTailNl.complete, false, '末尾带换行的半行写入不算坏文件');
+      const rBlank = await cc.read(put('cc-tail-blank.jsonl', [ccLine('一'), '{"type":"user", broken', '', ''].join('\n')));
+      assert.notEqual(rBlank.complete, false, '坏行之后只有空行仍视为末尾半行');
+
+      const rNoise = await cc.read(put('cc-noise.jsonl', ['null', '42', '[1,2]', ccLine('噪音之后')].join('\n') + '\n'));
+      assert.notEqual(rNoise.complete, false, '合法 JSON 的噪音不是解析失败');
+      assert.equal(rNoise.badLine, undefined);
+
+      const hdr = j({ type: 'session', id: 'parse-dsh', version: 1, createdAt: 1, cwd: '/w' });
+      const um = (text) => j({ type: 'user/message', seq: 1, time: 1, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+      const dsh = ADAPTERS['deepseek-harness'];
+      const dMid = await dsh.read(put('dsh-mid.jsonl', [hdr, um('问'), '{"type":"user/message", broken', um('追')].join('\n') + '\n'));
+      assert.equal(dMid.complete, false);
+      assert.equal(dMid.badLine, 3, 'DSH 行号应含首行 header');
+      const dTail = await dsh.read(put('dsh-tail.jsonl', [hdr, um('问'), '{"type":"user/message", broken'].join('\n')));
+      assert.notEqual(dTail.complete, false, 'DSH 末尾半行不算坏文件');
+      const dNoise = await dsh.read(put('dsh-noise.jsonl', [hdr, um('问'), '42', '[1,2]', 'null'].join('\n') + '\n'));
+      assert.notEqual(dNoise.complete, false, 'DSH 合法 JSON 噪音不是解析失败');
+    });
+
+    const onlyRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-badline', id)]));
+    const cd = path.join(T, 'badline-ingest', 'claude');
+    onlyRoots['claude-code'] = cd;
+    const store = freshStore();
+    const ing = new LocalIngestor(store, onlyRoots);
+    const f = path.join(cd, 'proj', 'badline.jsonl');
+    const ev = (text, sid = 'bl-1') => j({ type: 'user', sessionId: sid, cwd: '/w/bl', timestamp: ts(1), message: { role: 'user', content: text } });
+    const four = (c = 'C') => [ev('A'), ev('B'), ev(c), ev('D')].join('\n') + '\n';
+    const idOf = (ext) => store.db.prepare("SELECT id FROM conversations WHERE source='claude-code' AND external_id=?").get(ext).id;
+    const srcError = () => ing.getStatus().find((x) => x.id === 'claude-code').error;
+
+    await t('1 坏行', '入库：中间坏行不覆盖已有完整备份、来源错误含文件与行号、修好后恢复更新并清错；新会话首读带坏行照常入库', async () => {
+      write(f, four());
+      await ing.scanOnce();
+      const id = idOf('bl-1');
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D']);
+      assert.equal(srcError(), null);
+
+      // C 所在行变成坏 JSON，文件有变化 → 读取会得到 A/B/D 的残缺快照
+      write(f, [ev('A'), ev('B'), '{"type":"user", broken', ev('D')].join('\n') + '\n');
+      const rBad = await ing.scanOnce();
+      assert.equal(rBad.changed, 0, '残缺快照不应产生任何写入');
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D'], '库里必须完整保留上次的 A/B/C/D');
+      assert.match(srcError(), /badline\.jsonl/);
+      assert.match(srcError(), /第 3 行/);
+      assert.match(srcError(), /已保留上次的完整备份/);
+      const cur = store.getCursor(f);
+      assert.ok(cur && cur.size === fs.statSync(f).size && cur.mtime_ms === Math.floor(fs.statSync(f).mtimeMs), '游标照常提交，文件再变化时会重新读');
+
+      // 文件再次变化但坏行还在：仍然不写，错误提示保持
+      write(f, [ev('A'), ev('B'), '{"type":"user", broken', ev('D'), ''].join('\n'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D']);
+      assert.match(srcError(), /第 3 行/);
+
+      // 修好这一行：完整快照正常覆盖，错误清掉
+      write(f, four('C 修好了'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C 修好了', 'D']);
+      assert.equal(srcError(), null, '完整读取后错误应清除');
+
+      // 新会话第一次读就有中间坏行：照常入库（有总比没有好），并提示错误
+      const f2 = path.join(cd, 'proj', 'firstbad.jsonl');
+      write(f2, [ev('新一', 'bl-2'), '{"type":"user", broken', ev('新二', 'bl-2')].join('\n') + '\n');
+      await ing.scanOnce();
+      const id2 = idOf('bl-2');
+      assert.deepEqual(msgs(store, id2).map((m) => m.content), ['新一', '新二']);
+      assert.match(srcError(), /firstbad\.jsonl/);
+      assert.match(srcError(), /第 2 行/);
+
+      // 另一个文件修好后，错误只剩仍损坏的那个文件
+      write(f, four('C 再次更新'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C 再次更新', 'D']);
+      assert.match(srcError(), /firstbad\.jsonl/);
+      assert.ok(!/badline\.jsonl/.test(srcError()), '已修好的文件不再出现在错误里');
+
+      write(f2, [ev('新一', 'bl-2'), ev('新二', 'bl-2'), ev('新三', 'bl-2')].join('\n') + '\n');
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id2).map((m) => m.content), ['新一', '新二', '新三']);
+      assert.equal(srcError(), null);
+    });
+    store.close();
+  }
+
   // ---------- DSH（deepseek-harness）：0.6.1 旧游标清理 ----------
   {
     const store = freshStore();
@@ -519,7 +626,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     const um = (seq, text, kind = 'user') => j({ type: 'user/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { role: 'user', source: { kind }, content: [{ type: 'text', text }] } });
     const am = (seq, text, op = 'append') => j({ type: 'assistant/message', seq, time: 1700000000000 + seq, surfaceOp: op, data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
     write(path.join(base, 's1', 'session.jsonl'), hdr('old-gen') + '\n' + um(1, '旧代') + '\n');
-    write(path.join(base, 's1', 'session.v3.jsonl'), [hdr('dsh-1'), um(1, 'DSH 问题'), um(2, '系统注入', 'system'), am(3, '回答一'), am(4, '回答二'), am(5, '替换', { op: 'replace' }), 'bad', j({ type: 'session/title', data: { title: 'DSH 标题' } }), j({ type: 'user/message' })].join('\n') + '\n');
+    write(path.join(base, 's1', 'session.v3.jsonl'), [hdr('dsh-1'), um(1, 'DSH 问题'), um(2, '系统注入', 'system'), am(3, '回答一'), am(4, '回答二'), am(5, '替换', { op: 'replace' }), '42', j({ type: 'session/title', data: { title: 'DSH 标题' } }), j({ type: 'user/message' })].join('\n') + '\n');
     write(path.join(base, 's2', 'session.jsonl'), '');
     write(path.join(base, 's3', 'session.jsonl'), '{"type":"sess');
     write(path.join(base, 's4', 'session.jsonl'), hdr('sub', { origin: 'subagent' }) + '\n' + um(1, '子代理') + '\n');
@@ -1124,10 +1231,10 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.deepEqual(a, b);
       assert.equal(JSON.stringify(a), JSON.stringify(b));
     };
-    /** 0.6.0：deepseek-harness 返回对象新增 strippedBlocks，与旧实现对照时先剔除该统计字段 */
+    /** 0.6.0：deepseek-harness 返回对象新增 strippedBlocks；第二批新增 complete/badLine（仅坏行时出现），对照旧实现时剔除 */
     const withoutStripped = (r) => {
       if (!r) return r;
-      const { strippedBlocks, ...rest } = r;
+      const { strippedBlocks, complete, badLine, ...rest } = r;
       return rest;
     };
 
