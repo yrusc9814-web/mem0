@@ -76,7 +76,11 @@ async function read(file) {
   const messages = [];
   let title;
   let strippedBlocks = 0;
+  let lineNo = 0;
+  let badLine = null; // 第一处「后面还有内容」的坏行行号（末尾写到一半的行不算）
+  let pendingBad = null; // 暂时视为末尾半行；后面再出现非空行才确认为中间坏行
   for await (const line of readLines(file, file.endsWith('.zstd') ? { decompress: zstd } : undefined)) {
+    lineNo++;
     if (!seenHeader) {
       seenHeader = true;
       try { header = JSON.parse(line); } catch { return null; }
@@ -85,8 +89,15 @@ async function read(file) {
       continue;
     }
     if (!line.trim()) continue;
+    if (pendingBad !== null) {
+      if (badLine === null) badLine = pendingBad;
+      pendingBad = null;
+    }
     let row;
-    try { row = JSON.parse(line); } catch { continue; }
+    try { row = JSON.parse(line); } catch {
+      if (pendingBad === null) pendingBad = lineNo;
+      continue;
+    }
     const data = row && row.data;
     if (!data || typeof data !== 'object') continue;
     if (row.type === 'session/title' && typeof data.title === 'string') { title = data.title; continue; }
@@ -105,11 +116,14 @@ async function read(file) {
   }
   if (!seenHeader) return null; // 空文件
   if (!messages.some((m) => m.role === 'user')) return null;
-  return {
+  const snapshot = {
     source: ID, externalId: header.id, title, workspace: header.cwd || null,
     createdAt: Number.isFinite(header.createdAt) ? header.createdAt : undefined,
     messages, strippedBlocks, ingestMethod: 'local',
   };
+  // 文件中间有解析失败的行：标记不完整，交给 db/ingest 决定是否保留旧备份
+  if (badLine !== null) { snapshot.complete = false; snapshot.badLine = badLine; }
+  return snapshot;
 }
 
 module.exports = { id: ID, label: 'DeepSeek Harness', discover, read };

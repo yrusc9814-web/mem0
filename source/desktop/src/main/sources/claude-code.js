@@ -71,10 +71,21 @@ async function read(file) {
   let summary = null;
   let customTitle = null;
   let aiTitle = null;
+  let lineNo = 0;
+  let badLine = null; // 第一处「后面还有内容」的坏行行号（末尾写到一半的行不算）
+  let pendingBad = null; // 暂时视为末尾半行；后面再出现非空行才确认为中间坏行
   for await (const line of readLines(file)) {
+    lineNo++;
     if (!line.trim()) continue;
+    if (pendingBad !== null) {
+      if (badLine === null) badLine = pendingBad;
+      pendingBad = null;
+    }
     let ev;
-    try { ev = JSON.parse(line); } catch { continue; }
+    try { ev = JSON.parse(line); } catch {
+      if (pendingBad === null) pendingBad = lineNo;
+      continue;
+    }
     if (!ev || typeof ev !== 'object') continue;
     if (ev.type === 'summary' && typeof ev.summary === 'string') { summary = ev.summary; continue; }
     if (ev.type === 'custom-title' && typeof ev.customTitle === 'string') { customTitle = ev.customTitle; continue; }
@@ -107,7 +118,7 @@ async function read(file) {
     }
   }
   if (!messages.length) return null;
-  return {
+  const snapshot = {
     source: ID,
     externalId: sessionId,
     title: customTitle || aiTitle || summary || undefined,
@@ -116,6 +127,9 @@ async function read(file) {
     strippedBlocks: stats.stripped,
     ingestMethod: 'local',
   };
+  // 文件中间有解析失败的行：内容不完整，不能让这份残缺快照覆盖库里的完整备份
+  if (badLine !== null) { snapshot.complete = false; snapshot.badLine = badLine; }
+  return snapshot;
 }
 
 module.exports = { id: ID, label: 'Claude Code', discover, read };

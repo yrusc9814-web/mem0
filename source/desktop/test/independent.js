@@ -122,7 +122,6 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     write(path.join(dir, 'cc-1.jsonl'), [
       j({ type: 'summary', summary: '摘要标题' }),
       ev('user', '你好 👋🏽 emoji 测试 مرحبا 𠜎𠜱'),
-      '{"type":"user", broken',
       ev('assistant', [{ type: 'text', text: '第一块' }, { type: 'thinking', thinking: 'secret' }]),
       ev('assistant', [{ type: 'text', text: '第二块' }, { type: 'tool_use', name: 'Bash', input: { cmd: 'ls' } }]),
       ev('user', [{ type: 'tool_result', content: 'X'.repeat(10000) }]),
@@ -397,6 +396,114 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     store.close();
   }
 
+  // ---------- 第二批 01：文件中间坏行 → 不完整快照，绝不覆盖已有完整备份 ----------
+  {
+    const pd = path.join(T, 'badline-parse');
+    const put = (name, s) => {
+      const f = path.join(pd, name);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, s);
+      return f;
+    };
+    const ccLine = (text) => j({ type: 'user', sessionId: 'parse-cc', message: { role: 'user', content: text } });
+
+    await t('1 坏行', '解析器：中间坏行 complete=false 且带首处行号；末尾半行/合法噪音不算坏行（Claude/DSH）', async () => {
+      const cc = ADAPTERS['claude-code'];
+      const mid = put('cc-mid.jsonl', [ccLine('一'), '{"type":"user", broken', ccLine('二')].join('\n') + '\n');
+      const rMid = await cc.read(mid);
+      assert.equal(rMid.complete, false);
+      assert.equal(rMid.badLine, 2, '应报告第一处坏行的 1 基行号');
+      assert.deepEqual(rMid.messages.map((m) => m.content), ['一', '二'], '坏行本身仍按噪音跳过');
+
+      const rTail = await cc.read(put('cc-tail.jsonl', [ccLine('一'), '{"type":"user", broken'].join('\n')));
+      assert.notEqual(rTail.complete, false, '末尾没有换行的半行写入不算坏文件');
+      assert.equal(rTail.badLine, undefined);
+      const rTailNl = await cc.read(put('cc-tail-nl.jsonl', [ccLine('一'), '{"type":"user", broken'].join('\n') + '\n'));
+      assert.notEqual(rTailNl.complete, false, '末尾带换行的半行写入不算坏文件');
+      const rBlank = await cc.read(put('cc-tail-blank.jsonl', [ccLine('一'), '{"type":"user", broken', '', ''].join('\n')));
+      assert.notEqual(rBlank.complete, false, '坏行之后只有空行仍视为末尾半行');
+
+      const rNoise = await cc.read(put('cc-noise.jsonl', ['null', '42', '[1,2]', ccLine('噪音之后')].join('\n') + '\n'));
+      assert.notEqual(rNoise.complete, false, '合法 JSON 的噪音不是解析失败');
+      assert.equal(rNoise.badLine, undefined);
+
+      const hdr = j({ type: 'session', id: 'parse-dsh', version: 1, createdAt: 1, cwd: '/w' });
+      const um = (text) => j({ type: 'user/message', seq: 1, time: 1, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+      const dsh = ADAPTERS['deepseek-harness'];
+      const dMid = await dsh.read(put('dsh-mid.jsonl', [hdr, um('问'), '{"type":"user/message", broken', um('追')].join('\n') + '\n'));
+      assert.equal(dMid.complete, false);
+      assert.equal(dMid.badLine, 3, 'DSH 行号应含首行 header');
+      const dTail = await dsh.read(put('dsh-tail.jsonl', [hdr, um('问'), '{"type":"user/message", broken'].join('\n')));
+      assert.notEqual(dTail.complete, false, 'DSH 末尾半行不算坏文件');
+      const dNoise = await dsh.read(put('dsh-noise.jsonl', [hdr, um('问'), '42', '[1,2]', 'null'].join('\n') + '\n'));
+      assert.notEqual(dNoise.complete, false, 'DSH 合法 JSON 噪音不是解析失败');
+    });
+
+    const onlyRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-badline', id)]));
+    const cd = path.join(T, 'badline-ingest', 'claude');
+    onlyRoots['claude-code'] = cd;
+    const store = freshStore();
+    const ing = new LocalIngestor(store, onlyRoots);
+    const f = path.join(cd, 'proj', 'badline.jsonl');
+    const ev = (text, sid = 'bl-1') => j({ type: 'user', sessionId: sid, cwd: '/w/bl', timestamp: ts(1), message: { role: 'user', content: text } });
+    const four = (c = 'C') => [ev('A'), ev('B'), ev(c), ev('D')].join('\n') + '\n';
+    const idOf = (ext) => store.db.prepare("SELECT id FROM conversations WHERE source='claude-code' AND external_id=?").get(ext).id;
+    const srcError = () => ing.getStatus().find((x) => x.id === 'claude-code').error;
+
+    await t('1 坏行', '入库：中间坏行不覆盖已有完整备份、来源错误含文件与行号、修好后恢复更新并清错；新会话首读带坏行照常入库', async () => {
+      write(f, four());
+      await ing.scanOnce();
+      const id = idOf('bl-1');
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D']);
+      assert.equal(srcError(), null);
+
+      // C 所在行变成坏 JSON，文件有变化 → 读取会得到 A/B/D 的残缺快照
+      write(f, [ev('A'), ev('B'), '{"type":"user", broken', ev('D')].join('\n') + '\n');
+      const rBad = await ing.scanOnce();
+      assert.equal(rBad.changed, 0, '残缺快照不应产生任何写入');
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D'], '库里必须完整保留上次的 A/B/C/D');
+      assert.match(srcError(), /badline\.jsonl/);
+      assert.match(srcError(), /第 3 行/);
+      assert.match(srcError(), /已保留上次的完整备份/);
+      const cur = store.getCursor(f);
+      assert.ok(cur && cur.size === fs.statSync(f).size && cur.mtime_ms === Math.floor(fs.statSync(f).mtimeMs), '游标照常提交，文件再变化时会重新读');
+
+      // 文件再次变化但坏行还在：仍然不写，错误提示保持
+      write(f, [ev('A'), ev('B'), '{"type":"user", broken', ev('D'), ''].join('\n'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C', 'D']);
+      assert.match(srcError(), /第 3 行/);
+
+      // 修好这一行：完整快照正常覆盖，错误清掉
+      write(f, four('C 修好了'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C 修好了', 'D']);
+      assert.equal(srcError(), null, '完整读取后错误应清除');
+
+      // 新会话第一次读就有中间坏行：照常入库（有总比没有好），并提示错误
+      const f2 = path.join(cd, 'proj', 'firstbad.jsonl');
+      write(f2, [ev('新一', 'bl-2'), '{"type":"user", broken', ev('新二', 'bl-2')].join('\n') + '\n');
+      await ing.scanOnce();
+      const id2 = idOf('bl-2');
+      assert.deepEqual(msgs(store, id2).map((m) => m.content), ['新一', '新二']);
+      assert.match(srcError(), /firstbad\.jsonl/);
+      assert.match(srcError(), /第 2 行/);
+
+      // 另一个文件修好后，错误只剩仍损坏的那个文件
+      write(f, four('C 再次更新'));
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['A', 'B', 'C 再次更新', 'D']);
+      assert.match(srcError(), /firstbad\.jsonl/);
+      assert.ok(!/badline\.jsonl/.test(srcError()), '已修好的文件不再出现在错误里');
+
+      write(f2, [ev('新一', 'bl-2'), ev('新二', 'bl-2'), ev('新三', 'bl-2')].join('\n') + '\n');
+      await ing.scanOnce();
+      assert.deepEqual(msgs(store, id2).map((m) => m.content), ['新一', '新二', '新三']);
+      assert.equal(srcError(), null);
+    });
+    store.close();
+  }
+
   // ---------- DSH（deepseek-harness）：0.6.1 旧游标清理 ----------
   {
     const store = freshStore();
@@ -443,6 +550,110 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(store.getKv('dsh_clean_v1'), '1');
     });
     store.close();
+  }
+
+  // ---------- 第二批 10：DSH 清洗 V2（完整替换，删掉迁移残留的旧尾部） ----------
+  {
+    const dshRoot = path.join(T, 'v2-dsh');
+    const onlyRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2', id)]));
+    onlyRoots['deepseek-harness'] = dshRoot;
+    const hdr = (id) => j({ type: 'session', id, version: 1, createdAt: 1700000000000, cwd: '/w/v2' });
+    const um = (seq, text) => j({ type: 'user/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+    const am = (seq, text) => j({ type: 'assistant/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
+    const dshConv = (ext, list) => ({ source: 'deepseek-harness', externalId: ext, ingestMethod: 'local', messages: list.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) });
+    const f = path.join(dshRoot, 'proj', 'conv1', 'session.jsonl');
+    const store = freshStore();
+
+    await t('2 DSH V2', 'V2 清游标并写标记：完整快照（3→2）删掉旧尾部且 FTS 同步，成功后清标记；V2 第二次打开不重跑', async () => {
+      const up = store.upsertConversation(dshConv('dsh-v2-1', ['旧一', '旧二', '旧三']));
+      const id = up.id;
+      write(f, [hdr('dsh-v2-1'), um(1, '新一'), am(2, '新二')].join('\n') + '\n');
+      const sig = fs.statSync(f);
+      store.setCursor(f, 'deepseek-harness', sig.size, sig.mtimeMs);
+      store.setKv('dsh_clean_v1', '1'); // 已执行过 V1 的库也必须跑 V2
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['旧一', '旧二', '旧三']);
+      assert.equal(store.search('旧三').length, 1, '迁移前旧尾部应能搜到');
+
+      assert.equal(store.migrateDshCleanV2(), true);
+      assert.equal(store.migrateDshCleanV2(), false, '同一库第二次调用应返回 false');
+      assert.equal(store.getKv('dsh_clean_v2'), '1');
+      assert.equal(store.getKv('dsh_replace_pending'), '1');
+      assert.equal(store.getCursor(f), null, 'V2 应清掉 DSH 游标');
+
+      await new LocalIngestor(store, onlyRoots).scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['新一', '新二'], '完整快照应删掉多余尾部');
+      assert.equal(store.db.prepare('SELECT message_count FROM conversations WHERE id = ?').get(id).message_count, 2);
+      assert.equal(store.search('旧三').length, 0, '旧尾部必须从全文索引里消失');
+      store.db.exec("INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)");
+      assert.equal(store.getKv('dsh_replace_pending'), null, '一轮全部成功后应清掉待整理标记');
+
+      // 第二次打开：V2 不重复执行，不重新清游标/写标记
+      const sig2 = fs.statSync(f);
+      store.setCursor(f, 'deepseek-harness', sig2.size, sig2.mtimeMs);
+      const store2 = Store.open(path.dirname(store.file));
+      assert.equal(store2.migrateDshCleanV2(), false, '已执行过 V2 的库第二次打开不应重跑');
+      assert.equal(store2.getKv('dsh_clean_v2'), '1');
+      assert.equal(store2.getKv('dsh_replace_pending'), null);
+      assert.ok(store2.getCursor(f), '第二次打开不应再清游标');
+      store2.close();
+    });
+
+    await t('2 DSH V2', '标记清除后 DSH 快照变短不再删尾部（恢复原行为）', () => {
+      const id = store.db.prepare("SELECT id FROM conversations WHERE source='deepseek-harness' AND external_id='dsh-v2-1'").get().id;
+      store.upsertConversation(dshConv('dsh-v2-1', ['只更新正文']));
+      const got = msgs(store, id);
+      assert.equal(got.length, 2, '标记不存在时不应截断旧尾部');
+      assert.equal(got[0].content, '只更新正文');
+      assert.equal(got[1].content, '新二');
+    });
+    store.close();
+
+    // 扫描中途出错：标记保留；下一轮成功后清掉
+    const errRoot = path.join(T, 'v2-dsh-error');
+    const errRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2e', id)]));
+    errRoots['deepseek-harness'] = errRoot;
+    const fGood = path.join(errRoot, 'p', 's1', 'session.jsonl');
+    const fBad = path.join(errRoot, 'p', 's2', 'session.jsonl.zstd');
+    const errStore = freshStore();
+    await t('2 DSH V2', '扫描中途出错：标记保留、已替换的正文保留；下一轮全部成功后标记清除', async () => {
+      const id = errStore.upsertConversation(dshConv('dsh-v2-err', ['旧一', '旧二', '旧三'])).id;
+      write(fGood, [hdr('dsh-v2-err'), um(1, '新一'), am(2, '新二')].join('\n') + '\n');
+      const sig = fs.statSync(fGood);
+      errStore.setCursor(fGood, 'deepseek-harness', sig.size, sig.mtimeMs);
+      // 另一个文件是损坏的 zstd → read 抛错，这一轮不算全部成功
+      fs.mkdirSync(path.dirname(fBad), { recursive: true });
+      fs.writeFileSync(fBad, 'not zstd'); age(fBad);
+
+      assert.equal(errStore.migrateDshCleanV2(), true);
+      await new LocalIngestor(errStore, errRoots).scanOnce();
+      assert.deepEqual(msgs(errStore, id).map((m) => m.content), ['新一', '新二'], '出错前已读到的完整快照照常替换');
+      assert.equal(errStore.getKv('dsh_replace_pending'), '1', '中途出错时标记必须保留');
+
+      // 修好坏文件后下一轮：另一个文件游标未变被跳过，坏文件成功读取 → 标记清除
+      write(fBad, zlib.zstdCompressSync(Buffer.from([hdr('dsh-v2-err2'), um(1, '另外一问'), am(2, '另外一答')].join('\n') + '\n')));
+      await new LocalIngestor(errStore, errRoots).scanOnce();
+      assert.equal(errStore.getKv('dsh_replace_pending'), null, '下一轮全部成功后应清标记');
+      assert.ok(errStore.db.prepare("SELECT 1 FROM conversations WHERE external_id='dsh-v2-err2'").get(), '修好的文件应正常入库');
+    });
+    errStore.close();
+
+    // 墓碑：迁移重读不复活已删除会话
+    const tombRoot = path.join(T, 'v2-dsh-tomb');
+    const tombRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2t', id)]));
+    tombRoots['deepseek-harness'] = tombRoot;
+    const fTomb = path.join(tombRoot, 'p', 's', 'session.jsonl');
+    const tombStore = freshStore();
+    await t('2 DSH V2', '墓碑会话不被 V2 重读复活，墓碑保持', async () => {
+      const id = tombStore.upsertConversation(dshConv('dsh-v2-tomb', ['旧一', '旧二', '旧三'])).id;
+      tombStore.deleteConversation(id);
+      assert.ok(tombStore.db.prepare('SELECT 1 FROM deleted_conversations WHERE id = ?').get(id));
+      write(fTomb, [hdr('dsh-v2-tomb'), um(1, '旧一'), am(2, '旧二'), um(3, '旧三')].join('\n') + '\n');
+      assert.equal(tombStore.migrateDshCleanV2(), true);
+      await new LocalIngestor(tombStore, tombRoots).scanOnce();
+      assert.equal(tombStore.db.prepare('SELECT COUNT(*) n FROM conversations WHERE id = ?').get(id).n, 0, '删除的会话不应复活');
+      assert.ok(tombStore.db.prepare('SELECT 1 FROM deleted_conversations WHERE id = ?').get(id), '墓碑仍在');
+    });
+    tombStore.close();
   }
 
   // ---------- Codex ----------
@@ -519,7 +730,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     const um = (seq, text, kind = 'user') => j({ type: 'user/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { role: 'user', source: { kind }, content: [{ type: 'text', text }] } });
     const am = (seq, text, op = 'append') => j({ type: 'assistant/message', seq, time: 1700000000000 + seq, surfaceOp: op, data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
     write(path.join(base, 's1', 'session.jsonl'), hdr('old-gen') + '\n' + um(1, '旧代') + '\n');
-    write(path.join(base, 's1', 'session.v3.jsonl'), [hdr('dsh-1'), um(1, 'DSH 问题'), um(2, '系统注入', 'system'), am(3, '回答一'), am(4, '回答二'), am(5, '替换', { op: 'replace' }), 'bad', j({ type: 'session/title', data: { title: 'DSH 标题' } }), j({ type: 'user/message' })].join('\n') + '\n');
+    write(path.join(base, 's1', 'session.v3.jsonl'), [hdr('dsh-1'), um(1, 'DSH 问题'), um(2, '系统注入', 'system'), am(3, '回答一'), am(4, '回答二'), am(5, '替换', { op: 'replace' }), '42', j({ type: 'session/title', data: { title: 'DSH 标题' } }), j({ type: 'user/message' })].join('\n') + '\n');
     write(path.join(base, 's2', 'session.jsonl'), '');
     write(path.join(base, 's3', 'session.jsonl'), '{"type":"sess');
     write(path.join(base, 's4', 'session.jsonl'), hdr('sub', { origin: 'subagent' }) + '\n' + um(1, '子代理') + '\n');
@@ -1124,10 +1335,10 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.deepEqual(a, b);
       assert.equal(JSON.stringify(a), JSON.stringify(b));
     };
-    /** 0.6.0：deepseek-harness 返回对象新增 strippedBlocks，与旧实现对照时先剔除该统计字段 */
+    /** 0.6.0：deepseek-harness 返回对象新增 strippedBlocks；第二批新增 complete/badLine（仅坏行时出现），对照旧实现时剔除 */
     const withoutStripped = (r) => {
       if (!r) return r;
-      const { strippedBlocks, ...rest } = r;
+      const { strippedBlocks, complete, badLine, ...rest } = r;
       return rest;
     };
 
@@ -1749,6 +1960,30 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:旧版扩展内容'], '库内 snapshot_at 仍挡住更旧的快照');
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'snapshot_at').length, 1, 'snapshot_at 只补一次');
+    });
+
+    await t('2b upsert', '网页流式更新不清空时间：回答从半截变完整后 created_at 仍为首存时间，今日消息计数不变', () => {
+      const s = freshStore();
+      const W = (answer) => s.upsertConversation({
+        source: 'chatgpt-web', externalId: 'stream-time', ingestMethod: 'browser-extension', align: true,
+        messages: [{ role: 'user', content: '流式问题' }, { role: 'assistant', content: answer }],
+      });
+      const first = W('半截回');
+      const id = first.id;
+      const times1 = s.db.prepare('SELECT seq, created_at FROM messages WHERE conversation_id = ? ORDER BY seq').all(id);
+      assert.equal(times1.length, 2);
+      assert.ok(times1.every((r) => r.created_at != null), '首次入库两条消息都应补上时间');
+      const answerAt = times1[1].created_at;
+      assert.equal(s.stats().todayMessages, 2);
+
+      const second = W('完整的回答');
+      assert.deepEqual([second.changed, second.added], [true, 0]);
+      const times2 = s.db.prepare('SELECT seq, content, created_at FROM messages WHERE conversation_id = ? ORDER BY seq').all(id);
+      assert.equal(times2[0].created_at, times1[0].created_at, '用户消息时间不应变化');
+      assert.equal(times2[1].created_at, answerAt, '流式更新不带 createdAt 时应保留回答的首次入库时间');
+      assert.equal(times2[1].content, '完整的回答');
+      assert.equal(s.stats().todayMessages, 2, '两条消息都应仍计入今日消息');
+      s.close();
     });
 
     await t('2b upsert', '详情分页：getConversation 按 seq 区间读最近 200 条，取回顺序/总数不变', () => {

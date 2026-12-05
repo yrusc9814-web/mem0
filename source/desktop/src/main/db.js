@@ -275,6 +275,27 @@ class Store {
     });
   }
 
+  /**
+   * 第二批：DSH 解析器清洗 thinking/tool_calls 后，旧库里多出来的尾部还在。
+   * 清一次 DSH 游标，并写入「待整理替换」标记；标记存在期间，DSH 的完整快照按完整替换写入
+   * （更新正文并删掉多余尾部），一轮扫描全部成功后再清标记。
+   * 用自己的 kv 标记保证只执行一次；已执行过 V1 的库同样会执行。
+   */
+  migrateDshCleanV2() {
+    if (this.getKv('dsh_clean_v2')) return false;
+    return this.tx(() => {
+      this.db.prepare("DELETE FROM file_cursors WHERE source = 'deepseek-harness'").run();
+      this.setKv('dsh_clean_v2', '1');
+      this.setKv('dsh_replace_pending', '1');
+      return true;
+    });
+  }
+
+  /** DSH 一轮扫描全部成功后清除「待整理替换」标记 */
+  clearDshReplacePending() {
+    this.db.prepare("DELETE FROM kv WHERE k = 'dsh_replace_pending'").run();
+  }
+
   // ---------- 文件游标 ----------
   getCursor(p) {
     return this.db.prepare('SELECT size, mtime_ms FROM file_cursors WHERE path = ?').get(p) || null;
@@ -296,9 +317,13 @@ class Store {
     const id = hash(source, externalId);
     // capturedAt 是浏览器插件快照版本；旧版扩展不带时按原逻辑处理，不参与比较
     const snapshotAt = typeof conv.capturedAt === 'number' && Number.isFinite(conv.capturedAt) ? conv.capturedAt : null;
+    const incomplete = conv.complete === false;
     let messages = (conv.messages || []).filter((m) => m && typeof m.content === 'string' && m.content.trim());
     return this.tx(() => {
       const existing = this.db.prepare('SELECT id, title, title_locked, project_id, project_locked, stripped_blocks, original_title, snapshot_at FROM conversations WHERE id = ?').get(id);
+      // 来源文件中间有坏行：这是一份残缺快照。库里已有完整备份时整条不写（不覆盖、不截断），
+      // 等文件修好后的完整读取再更新；库里还没有时照常写入（有总比没有好）。
+      if (existing && incomplete) return { id, changed: false, added: 0, incomplete: true };
       // 旧快照后到：整条拒绝写入，绝不回退已确认的新版（比较与写入在同一事务里）
       if (existing && snapshotAt !== null && existing.snapshot_at != null && Number(existing.snapshot_at) > snapshotAt) {
         return { id, changed: false, added: 0, stale: true };
@@ -393,7 +418,8 @@ class Store {
       let added = 0;
       let oldCount = 0;
       const ins = this.db.prepare('INSERT INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
-      const upd = this.db.prepare('UPDATE messages SET role = ?, content = ?, created_at = ? WHERE conversation_id = ? AND seq = ?');
+      // 网页流式回复更新时来源通常不带 createdAt：保留首次入库的时间，不要清成 NULL
+      const upd = this.db.prepare('UPDATE messages SET role = ?, content = ?, created_at = COALESCE(?, created_at) WHERE conversation_id = ? AND seq = ?');
       const oldIter = this.db.prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq').iterate(id);
       for (const prev of oldIter) {
         const m = messages[oldCount];
@@ -414,8 +440,11 @@ class Store {
       }
       // 网页端会话被截断/编辑重发时删掉多余尾部；
       // Claude Code 每次读到的是完整快照，0.5.5 起解析规则会过滤掉工具内容，变短时同步删掉旧行。
+      // DSH 在「待整理替换」标记期间，完整快照也按完整替换处理（删掉清洗迁移残留的旧尾部）。
       // 其它本地来源（工具可能自行清理旧记录）和网页 align 路径保持原行为，不做截断。
-      if (oldCount > messages.length && (conv.authoritative || (source === 'claude-code' && !conv.align))) {
+      const dshFullReplace = source === 'deepseek-harness' && !incomplete
+        && this.getKv('dsh_replace_pending') === '1';
+      if (oldCount > messages.length && (conv.authoritative || dshFullReplace || (source === 'claude-code' && !conv.align))) {
         this.db.prepare('DELETE FROM messages WHERE conversation_id = ? AND seq >= ?').run(id, messages.length);
         changed = true;
         contentChanged = true;
@@ -438,7 +467,7 @@ class Store {
       if (snapshotAt !== null) {
         this.db.prepare('UPDATE conversations SET snapshot_at = ? WHERE id = ?').run(snapshotAt, id);
       }
-      return { id, changed, added };
+      return incomplete ? { id, changed, added, incomplete: true } : { id, changed, added };
     });
   }
 
