@@ -4103,6 +4103,35 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       resetStore.close();
     });
 
+    await t('2h 自动旧会话', '新会话失败 3 次后跳过不堵旧会话；追加消息后计数清零再试一次', async () => {
+      const store = freshStore();
+      const base = 1_700_000_550_000;
+      const oldConv = addConv(store, 'idle-old', ['旧问题', '旧回答'], base);
+      let now = base + 100_000;
+      const bad = addConv(store, 'idle-bad', ['坏新问题', '坏新回答'], now + 50);
+      const org = makeOrg(store, { now: () => now, autoOldPerTick: 1 });
+      enable(org);
+      now += 200; // 新会话停更已满 idleMs=100
+      responder = (body) => (JSON.stringify(body).includes('坏新问题') ? '这不是合法 JSON' : aiReply({ summary: '旧会话整理成功' }));
+      const n0 = requests.length;
+      for (let i = 0; i < 3; i++) assert.equal(await org.checkNow(), 0, `第 ${i + 1} 次新会话失败`);
+      assert.equal(requests.length, n0 + 3, '失败未满 3 次时每轮都重试新会话');
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 3);
+      assert.equal(store.getConversation(oldConv.id, { limit: 1 }).ai_organized_at, null, '新会话未跳过时先不整理旧会话');
+
+      assert.equal(await org.checkNow(), 1, '新会话满 3 次被跳过，同一轮/下一轮旧会话能整理');
+      assert.equal(store.getConversation(oldConv.id, { limit: 1 }).ai_organized_at, now);
+      assert.equal(requests.length, n0 + 4, '第 4 次请求应是旧会话，不再请求坏新会话');
+
+      // 会话内容真的变化：失败计数清零，允许再尝试一次
+      addConv(store, 'idle-bad', ['坏新问题', '坏新回答', '追加的新问题'], now - 150);
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 0, '新增消息应清零失败计数');
+      assert.equal(await org.checkNow(), 0);
+      assert.equal(requests.length, n0 + 5, '计数清零后应再尝试一次');
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 1);
+      store.close();
+    });
+
     await t('2h 自动旧会话', '失败分类与全局性失败：429/503/网络异常不计数且本轮只请求 1 次', async () => {
       assert.equal(isTransientAiError(new Error('HTTP 429 Too Many Requests')), true);
       assert.equal(isTransientAiError(new Error('HTTP 503 Service Unavailable')), true);

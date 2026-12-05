@@ -565,6 +565,7 @@ class Store {
   /**
    * 新活跃会话候选：水位线之后、消息数 >= 2、消息数超过上次整理水位，
    * 且最后活动时间不晚于 idleBefore（即已停更满空闲阈值）。
+   * 连续失败满 AI_MAX_FAILS 次的会话跳过；会话内容更新时 upsertConversation 会把计数清零。
    */
   listAiIdleCandidates({ watermark, idleBefore, limit = 50 } = {}) {
     const wm = Number(watermark);
@@ -576,7 +577,8 @@ class Store {
       ai_organized_at, ai_msg_watermark
       FROM conversations
       WHERE updated_at >= ? AND updated_at <= ? AND message_count >= 2 AND message_count > ai_msg_watermark
-      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, before, n);
+        AND ai_fail_count < ?
+      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, before, AI_MAX_FAILS, n);
   }
 
   /**
