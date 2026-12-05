@@ -275,6 +275,27 @@ class Store {
     });
   }
 
+  /**
+   * 第二批：DSH 解析器清洗 thinking/tool_calls 后，旧库里多出来的尾部还在。
+   * 清一次 DSH 游标，并写入「待整理替换」标记；标记存在期间，DSH 的完整快照按完整替换写入
+   * （更新正文并删掉多余尾部），一轮扫描全部成功后再清标记。
+   * 用自己的 kv 标记保证只执行一次；已执行过 V1 的库同样会执行。
+   */
+  migrateDshCleanV2() {
+    if (this.getKv('dsh_clean_v2')) return false;
+    return this.tx(() => {
+      this.db.prepare("DELETE FROM file_cursors WHERE source = 'deepseek-harness'").run();
+      this.setKv('dsh_clean_v2', '1');
+      this.setKv('dsh_replace_pending', '1');
+      return true;
+    });
+  }
+
+  /** DSH 一轮扫描全部成功后清除「待整理替换」标记 */
+  clearDshReplacePending() {
+    this.db.prepare("DELETE FROM kv WHERE k = 'dsh_replace_pending'").run();
+  }
+
   // ---------- 文件游标 ----------
   getCursor(p) {
     return this.db.prepare('SELECT size, mtime_ms FROM file_cursors WHERE path = ?').get(p) || null;
@@ -419,8 +440,11 @@ class Store {
       }
       // 网页端会话被截断/编辑重发时删掉多余尾部；
       // Claude Code 每次读到的是完整快照，0.5.5 起解析规则会过滤掉工具内容，变短时同步删掉旧行。
+      // DSH 在「待整理替换」标记期间，完整快照也按完整替换处理（删掉清洗迁移残留的旧尾部）。
       // 其它本地来源（工具可能自行清理旧记录）和网页 align 路径保持原行为，不做截断。
-      if (oldCount > messages.length && (conv.authoritative || (source === 'claude-code' && !conv.align))) {
+      const dshFullReplace = source === 'deepseek-harness' && !incomplete
+        && this.getKv('dsh_replace_pending') === '1';
+      if (oldCount > messages.length && (conv.authoritative || dshFullReplace || (source === 'claude-code' && !conv.align))) {
         this.db.prepare('DELETE FROM messages WHERE conversation_id = ? AND seq >= ?').run(id, messages.length);
         changed = true;
         contentChanged = true;

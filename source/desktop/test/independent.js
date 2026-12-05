@@ -552,6 +552,110 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     store.close();
   }
 
+  // ---------- 第二批 10：DSH 清洗 V2（完整替换，删掉迁移残留的旧尾部） ----------
+  {
+    const dshRoot = path.join(T, 'v2-dsh');
+    const onlyRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2', id)]));
+    onlyRoots['deepseek-harness'] = dshRoot;
+    const hdr = (id) => j({ type: 'session', id, version: 1, createdAt: 1700000000000, cwd: '/w/v2' });
+    const um = (seq, text) => j({ type: 'user/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+    const am = (seq, text) => j({ type: 'assistant/message', seq, time: 1700000000000 + seq, surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
+    const dshConv = (ext, list) => ({ source: 'deepseek-harness', externalId: ext, ingestMethod: 'local', messages: list.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) });
+    const f = path.join(dshRoot, 'proj', 'conv1', 'session.jsonl');
+    const store = freshStore();
+
+    await t('2 DSH V2', 'V2 清游标并写标记：完整快照（3→2）删掉旧尾部且 FTS 同步，成功后清标记；V2 第二次打开不重跑', async () => {
+      const up = store.upsertConversation(dshConv('dsh-v2-1', ['旧一', '旧二', '旧三']));
+      const id = up.id;
+      write(f, [hdr('dsh-v2-1'), um(1, '新一'), am(2, '新二')].join('\n') + '\n');
+      const sig = fs.statSync(f);
+      store.setCursor(f, 'deepseek-harness', sig.size, sig.mtimeMs);
+      store.setKv('dsh_clean_v1', '1'); // 已执行过 V1 的库也必须跑 V2
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['旧一', '旧二', '旧三']);
+      assert.equal(store.search('旧三').length, 1, '迁移前旧尾部应能搜到');
+
+      assert.equal(store.migrateDshCleanV2(), true);
+      assert.equal(store.migrateDshCleanV2(), false, '同一库第二次调用应返回 false');
+      assert.equal(store.getKv('dsh_clean_v2'), '1');
+      assert.equal(store.getKv('dsh_replace_pending'), '1');
+      assert.equal(store.getCursor(f), null, 'V2 应清掉 DSH 游标');
+
+      await new LocalIngestor(store, onlyRoots).scanOnce();
+      assert.deepEqual(msgs(store, id).map((m) => m.content), ['新一', '新二'], '完整快照应删掉多余尾部');
+      assert.equal(store.db.prepare('SELECT message_count FROM conversations WHERE id = ?').get(id).message_count, 2);
+      assert.equal(store.search('旧三').length, 0, '旧尾部必须从全文索引里消失');
+      store.db.exec("INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)");
+      assert.equal(store.getKv('dsh_replace_pending'), null, '一轮全部成功后应清掉待整理标记');
+
+      // 第二次打开：V2 不重复执行，不重新清游标/写标记
+      const sig2 = fs.statSync(f);
+      store.setCursor(f, 'deepseek-harness', sig2.size, sig2.mtimeMs);
+      const store2 = Store.open(path.dirname(store.file));
+      assert.equal(store2.migrateDshCleanV2(), false, '已执行过 V2 的库第二次打开不应重跑');
+      assert.equal(store2.getKv('dsh_clean_v2'), '1');
+      assert.equal(store2.getKv('dsh_replace_pending'), null);
+      assert.ok(store2.getCursor(f), '第二次打开不应再清游标');
+      store2.close();
+    });
+
+    await t('2 DSH V2', '标记清除后 DSH 快照变短不再删尾部（恢复原行为）', () => {
+      const id = store.db.prepare("SELECT id FROM conversations WHERE source='deepseek-harness' AND external_id='dsh-v2-1'").get().id;
+      store.upsertConversation(dshConv('dsh-v2-1', ['只更新正文']));
+      const got = msgs(store, id);
+      assert.equal(got.length, 2, '标记不存在时不应截断旧尾部');
+      assert.equal(got[0].content, '只更新正文');
+      assert.equal(got[1].content, '新二');
+    });
+    store.close();
+
+    // 扫描中途出错：标记保留；下一轮成功后清掉
+    const errRoot = path.join(T, 'v2-dsh-error');
+    const errRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2e', id)]));
+    errRoots['deepseek-harness'] = errRoot;
+    const fGood = path.join(errRoot, 'p', 's1', 'session.jsonl');
+    const fBad = path.join(errRoot, 'p', 's2', 'session.jsonl.zstd');
+    const errStore = freshStore();
+    await t('2 DSH V2', '扫描中途出错：标记保留、已替换的正文保留；下一轮全部成功后标记清除', async () => {
+      const id = errStore.upsertConversation(dshConv('dsh-v2-err', ['旧一', '旧二', '旧三'])).id;
+      write(fGood, [hdr('dsh-v2-err'), um(1, '新一'), am(2, '新二')].join('\n') + '\n');
+      const sig = fs.statSync(fGood);
+      errStore.setCursor(fGood, 'deepseek-harness', sig.size, sig.mtimeMs);
+      // 另一个文件是损坏的 zstd → read 抛错，这一轮不算全部成功
+      fs.mkdirSync(path.dirname(fBad), { recursive: true });
+      fs.writeFileSync(fBad, 'not zstd'); age(fBad);
+
+      assert.equal(errStore.migrateDshCleanV2(), true);
+      await new LocalIngestor(errStore, errRoots).scanOnce();
+      assert.deepEqual(msgs(errStore, id).map((m) => m.content), ['新一', '新二'], '出错前已读到的完整快照照常替换');
+      assert.equal(errStore.getKv('dsh_replace_pending'), '1', '中途出错时标记必须保留');
+
+      // 修好坏文件后下一轮：另一个文件游标未变被跳过，坏文件成功读取 → 标记清除
+      write(fBad, zlib.zstdCompressSync(Buffer.from([hdr('dsh-v2-err2'), um(1, '另外一问'), am(2, '另外一答')].join('\n') + '\n')));
+      await new LocalIngestor(errStore, errRoots).scanOnce();
+      assert.equal(errStore.getKv('dsh_replace_pending'), null, '下一轮全部成功后应清标记');
+      assert.ok(errStore.db.prepare("SELECT 1 FROM conversations WHERE external_id='dsh-v2-err2'").get(), '修好的文件应正常入库');
+    });
+    errStore.close();
+
+    // 墓碑：迁移重读不复活已删除会话
+    const tombRoot = path.join(T, 'v2-dsh-tomb');
+    const tombRoots = Object.fromEntries(Object.keys(ADAPTERS).map((id) => [id, path.join(T, 'nope-v2t', id)]));
+    tombRoots['deepseek-harness'] = tombRoot;
+    const fTomb = path.join(tombRoot, 'p', 's', 'session.jsonl');
+    const tombStore = freshStore();
+    await t('2 DSH V2', '墓碑会话不被 V2 重读复活，墓碑保持', async () => {
+      const id = tombStore.upsertConversation(dshConv('dsh-v2-tomb', ['旧一', '旧二', '旧三'])).id;
+      tombStore.deleteConversation(id);
+      assert.ok(tombStore.db.prepare('SELECT 1 FROM deleted_conversations WHERE id = ?').get(id));
+      write(fTomb, [hdr('dsh-v2-tomb'), um(1, '旧一'), am(2, '旧二'), um(3, '旧三')].join('\n') + '\n');
+      assert.equal(tombStore.migrateDshCleanV2(), true);
+      await new LocalIngestor(tombStore, tombRoots).scanOnce();
+      assert.equal(tombStore.db.prepare('SELECT COUNT(*) n FROM conversations WHERE id = ?').get(id).n, 0, '删除的会话不应复活');
+      assert.ok(tombStore.db.prepare('SELECT 1 FROM deleted_conversations WHERE id = ?').get(id), '墓碑仍在');
+    });
+    tombStore.close();
+  }
+
   // ---------- Codex ----------
   {
     const store = freshStore();
