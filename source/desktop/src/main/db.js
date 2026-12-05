@@ -393,7 +393,8 @@ class Store {
       let added = 0;
       let oldCount = 0;
       const ins = this.db.prepare('INSERT INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
-      const upd = this.db.prepare('UPDATE messages SET role = ?, content = ?, created_at = ? WHERE conversation_id = ? AND seq = ?');
+      // 网页流式回复更新时来源通常不带 createdAt：保留首次入库的时间，不要清成 NULL
+      const upd = this.db.prepare('UPDATE messages SET role = ?, content = ?, created_at = COALESCE(?, created_at) WHERE conversation_id = ? AND seq = ?');
       const oldIter = this.db.prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq').iterate(id);
       for (const prev of oldIter) {
         const m = messages[oldCount];

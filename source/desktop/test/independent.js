@@ -1751,6 +1751,30 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(cols.filter((c) => c === 'snapshot_at').length, 1, 'snapshot_at 只补一次');
     });
 
+    await t('2b upsert', '网页流式更新不清空时间：回答从半截变完整后 created_at 仍为首存时间，今日消息计数不变', () => {
+      const s = freshStore();
+      const W = (answer) => s.upsertConversation({
+        source: 'chatgpt-web', externalId: 'stream-time', ingestMethod: 'browser-extension', align: true,
+        messages: [{ role: 'user', content: '流式问题' }, { role: 'assistant', content: answer }],
+      });
+      const first = W('半截回');
+      const id = first.id;
+      const times1 = s.db.prepare('SELECT seq, created_at FROM messages WHERE conversation_id = ? ORDER BY seq').all(id);
+      assert.equal(times1.length, 2);
+      assert.ok(times1.every((r) => r.created_at != null), '首次入库两条消息都应补上时间');
+      const answerAt = times1[1].created_at;
+      assert.equal(s.stats().todayMessages, 2);
+
+      const second = W('完整的回答');
+      assert.deepEqual([second.changed, second.added], [true, 0]);
+      const times2 = s.db.prepare('SELECT seq, content, created_at FROM messages WHERE conversation_id = ? ORDER BY seq').all(id);
+      assert.equal(times2[0].created_at, times1[0].created_at, '用户消息时间不应变化');
+      assert.equal(times2[1].created_at, answerAt, '流式更新不带 createdAt 时应保留回答的首次入库时间');
+      assert.equal(times2[1].content, '完整的回答');
+      assert.equal(s.stats().todayMessages, 2, '两条消息都应仍计入今日消息');
+      s.close();
+    });
+
     await t('2b upsert', '详情分页：getConversation 按 seq 区间读最近 200 条，取回顺序/总数不变', () => {
       const W = (ext, n) => store.upsertConversation({
         source: 'gemini-web', externalId: ext, ingestMethod: 'browser-extension',
