@@ -44,6 +44,8 @@ class Store {
     this.ensureColumn('conversations', 'summary_locked', 'INTEGER NOT NULL DEFAULT 0');
     // 旧会话自动整理失败计数（幂等补列，不推进 SCHEMA_VERSION）
     this.ensureColumn('conversations', 'ai_fail_count', 'INTEGER NOT NULL DEFAULT 0');
+    // 浏览器插件快照版本（capturedAt）。旧快照后到时不覆盖新版；幂等补列，不推进 SCHEMA_VERSION
+    this.ensureColumn('conversations', 'snapshot_at', 'INTEGER DEFAULT NULL');
     this.ensureMcpTables();
   }
 
@@ -292,9 +294,15 @@ class Store {
     if (!ALL_SOURCES.includes(source)) throw new Error(`unknown source: ${source}`);
     if (!externalId) throw new Error('externalId required');
     const id = hash(source, externalId);
+    // capturedAt 是浏览器插件快照版本；旧版扩展不带时按原逻辑处理，不参与比较
+    const snapshotAt = typeof conv.capturedAt === 'number' && Number.isFinite(conv.capturedAt) ? conv.capturedAt : null;
     let messages = (conv.messages || []).filter((m) => m && typeof m.content === 'string' && m.content.trim());
     return this.tx(() => {
-      const existing = this.db.prepare('SELECT id, title, title_locked, project_id, project_locked, stripped_blocks, original_title FROM conversations WHERE id = ?').get(id);
+      const existing = this.db.prepare('SELECT id, title, title_locked, project_id, project_locked, stripped_blocks, original_title, snapshot_at FROM conversations WHERE id = ?').get(id);
+      // 旧快照后到：整条拒绝写入，绝不回退已确认的新版（比较与写入在同一事务里）
+      if (existing && snapshotAt !== null && existing.snapshot_at != null && Number(existing.snapshot_at) > snapshotAt) {
+        return { id, changed: false, added: 0, stale: true };
+      }
       if (!existing) {
         const tomb = this.db.prepare('SELECT msg_count FROM deleted_conversations WHERE id = ?').get(id);
         if (tomb) {
@@ -366,9 +374,9 @@ class Store {
         const matched = conv.workspace ? this.matchProjectByWorkspace(conv.workspace) : null;
         projectId = matched ? matched.id : (conv.projectId || null);
         this.db.prepare(`INSERT INTO conversations(id, source, external_id, title, url, workspace, created_at, updated_at, message_count, ingest_method,
-          original_title, stripped_blocks, project_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`).run(id, source, externalId, title, conv.url || null, conv.workspace || null,
-          createdAt, updatedAt, ingestMethod, originalTitle, strippedBlocks, projectId);
+          original_title, stripped_blocks, project_id, snapshot_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`).run(id, source, externalId, title, conv.url || null, conv.workspace || null,
+          createdAt, updatedAt, ingestMethod, originalTitle, strippedBlocks, projectId, snapshotAt);
       } else if (existing.project_locked === 1) {
         // 已静默锁定：保留库内 project_id，不做工作区自动覆盖
       } else if (conv.projectId !== undefined) {
@@ -381,6 +389,7 @@ class Store {
       }
       // 旧正文逐行比较，比较完即丢，不把整段历史读进内存；行数在迭代中顺带统计
       let changed = !existing;
+      let contentChanged = false; // 真正的消息新增/改动/截断（用于清零 AI 整理失败计数）
       let added = 0;
       let oldCount = 0;
       const ins = this.db.prepare('INSERT INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
@@ -391,6 +400,7 @@ class Store {
         if (m && (prev.content !== m.content || prev.role !== m.role)) {
           upd.run(m.role, m.content, m.createdAt ?? null, id, oldCount);
           changed = true;
+          contentChanged = true;
         }
         oldCount++;
       }
@@ -400,6 +410,7 @@ class Store {
         ins.run(hash(id, String(seq)), id, seq, m.role, m.content, m.createdAt ?? (ingestMethod === 'browser-extension' ? Date.now() : null));
         added++;
         changed = true;
+        contentChanged = true;
       }
       // 网页端会话被截断/编辑重发时删掉多余尾部；
       // Claude Code 每次读到的是完整快照，0.5.5 起解析规则会过滤掉工具内容，变短时同步删掉旧行。
@@ -407,17 +418,25 @@ class Store {
       if (oldCount > messages.length && (conv.authoritative || (source === 'claude-code' && !conv.align))) {
         this.db.prepare('DELETE FROM messages WHERE conversation_id = ? AND seq >= ?').run(id, messages.length);
         changed = true;
+        contentChanged = true;
       }
       const projectChanged = (!existing ? !!projectId : (existing.project_id == null ? null : existing.project_id) !== projectId);
       // 剥离块统计变大（同一会话重新采集到更多降噪块）也算需要落库的变更，但不影响 changed 语义
       const strippedGrew = strippedBlocks > (existing ? Number(existing.stripped_blocks) || 0 : 0);
+      // 会话内容真的变化了：清空整理失败计数，让更新过的会话能重新尝试；
+      // 仅改标题/归属/剥离统计不算内容变化，不重置计数。
+      const failReset = contentChanged ? ', ai_fail_count = 0' : '';
       if (changed || projectChanged || strippedGrew) {
         const count = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n;
         // title_locked=1 时 title 已在上面换成库内值，这里写回不会产生改动
         this.db.prepare(`UPDATE conversations SET title = COALESCE(NULLIF(?, ''), title), url = COALESCE(?, url),
           workspace = COALESCE(?, workspace), updated_at = MAX(COALESCE(updated_at,0), ?), message_count = ?,
-          project_id = ?, original_title = COALESCE(original_title, ?), stripped_blocks = MAX(COALESCE(stripped_blocks, 0), ?) WHERE id = ?`)
+          project_id = ?, original_title = COALESCE(original_title, ?), stripped_blocks = MAX(COALESCE(stripped_blocks, 0), ?)${failReset} WHERE id = ?`)
           .run(title, conv.url || null, conv.workspace || null, updatedAt, count, projectId, originalTitle, strippedBlocks, id);
+      }
+      // 新快照版本总是记录（即使内容没变）；旧版扩展不带 capturedAt 时不更新
+      if (snapshotAt !== null) {
+        this.db.prepare('UPDATE conversations SET snapshot_at = ? WHERE id = ?').run(snapshotAt, id);
       }
       return { id, changed, added };
     });
@@ -546,6 +565,7 @@ class Store {
   /**
    * 新活跃会话候选：水位线之后、消息数 >= 2、消息数超过上次整理水位，
    * 且最后活动时间不晚于 idleBefore（即已停更满空闲阈值）。
+   * 连续失败满 AI_MAX_FAILS 次的会话跳过；会话内容更新时 upsertConversation 会把计数清零。
    */
   listAiIdleCandidates({ watermark, idleBefore, limit = 50 } = {}) {
     const wm = Number(watermark);
@@ -557,7 +577,8 @@ class Store {
       ai_organized_at, ai_msg_watermark
       FROM conversations
       WHERE updated_at >= ? AND updated_at <= ? AND message_count >= 2 AND message_count > ai_msg_watermark
-      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, before, n);
+        AND ai_fail_count < ?
+      ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, before, AI_MAX_FAILS, n);
   }
 
   /**
@@ -858,15 +879,22 @@ class Store {
   /**
    * 新建或更新卡片（id 不存在时按给定 id 插入，供删除后的「撤销」原位恢复）。
    * 新卡 sort_order 追加到分组末尾；JSON 列统一以数组入参、数组出参。
+   * superseded 区分「没传」与「显式传空」：
+   *   - 没传且正文真的变了：把库内原 body 存为 superseded（与 importMemories 规则一致）；
+   *   - 没传且只改标签/标题：保留库内原 superseded；
+   *   - 显式传入（含空串，撤销恢复时用）：以调用方为准。
+   * sortOrder / createdAt 只在插入时生效，供删除后的撤销原样恢复。
    */
-  saveMemory({ id, group, title, body = '', tags = [], sourceIds = [], originLabel = '手动录入', superseded = '' } = {}) {
+  saveMemory({ id, group, title, body = '', tags = [], sourceIds = [], originLabel = '手动录入', superseded, sortOrder, createdAt } = {}) {
     if (!MEMORY_GROUPS.includes(group)) throw new Error(`unknown memory group: ${group}`);
     const name = String(title == null ? '' : title).trim();
     if (!name) throw new Error('memory title required');
     const tagsJson = JSON.stringify(normalizeList(tags));
     const sourceJson = JSON.stringify(normalizeList(sourceIds));
     const label = String(originLabel || '手动录入');
-    const oldBody = String(superseded || '');
+    const nextBody = String(body == null ? '' : body);
+    const explicitSuperseded = superseded !== undefined;
+    const supersededValue = explicitSuperseded ? String(superseded || '') : '';
     const now = Date.now();
     return this.tx(() => {
       const existing = id ? this.db.prepare(`SELECT ${MEMORY_COLS} FROM memories WHERE id = ?`).get(id) : null;
@@ -875,16 +903,24 @@ class Store {
         const order = moved
           ? this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n
           : existing.sort_order;
+        const oldSuperseded = explicitSuperseded
+          ? supersededValue
+          : (nextBody !== existing.body ? String(existing.body || '') : String(existing.superseded || ''));
         this.db.prepare(`UPDATE memories SET group_name = ?, title = ?, body = ?, tags_json = ?, source_ids_json = ?,
           origin_label = ?, superseded = ?, sort_order = ?, updated_at = ? WHERE id = ?`)
-          .run(group, name, String(body == null ? '' : body), tagsJson, sourceJson, label, oldBody, order, now, id);
+          .run(group, name, nextBody, tagsJson, sourceJson, label, oldSuperseded, order, now, id);
         return this.getMemory(id);
       }
       const newId = id || crypto.randomUUID();
-      const order = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n;
+      const order = Number.isFinite(Number(sortOrder)) && sortOrder !== null && sortOrder !== ''
+        ? Math.trunc(Number(sortOrder))
+        : this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM memories WHERE group_name = ?').get(group).n;
+      const created = Number.isFinite(Number(createdAt)) && createdAt !== null && createdAt !== ''
+        ? Number(createdAt)
+        : now;
       this.db.prepare(`INSERT INTO memories(id, group_name, title, body, tags_json, source_ids_json, origin_label,
         superseded, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(newId, group, name, String(body == null ? '' : body), tagsJson, sourceJson, label, oldBody, order, now, now);
+        .run(newId, group, name, nextBody, tagsJson, sourceJson, label, supersededValue, order, created, now);
       return this.getMemory(newId);
     });
   }

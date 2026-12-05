@@ -8,7 +8,8 @@
  * 协议（JSON 文本帧）：
  *   插件 → 桌面  { type:'hello', protocol:1, token?, pairCode?, extensionId, extensionVersion }
  *   桌面 → 插件  { type:'welcome', token?, desktopVersion } | { type:'error', code }
- *   插件 → 桌面  { type:'upsert', reqId, conversation:{ platform, externalId, title, url, messages:[{role,content,createdAt}], authoritative } }
+ *   插件 → 桌面  { type:'upsert', reqId, conversation:{ platform, externalId, title, url, messages:[{role,content,createdAt}], authoritative, capturedAt? } }
+ *                 capturedAt 为快照版本；桌面端据此拒绝后到的旧快照（ack stale:true）
  *   桌面 → 插件  { type:'ack', reqId, ok, changed, added, error? }
  *   插件 → 桌面  { type:'ping' }  桌面 → 插件 { type:'pong' }
  */
@@ -20,6 +21,9 @@ const PROTOCOL = 1;
 const DEFAULT_PORT = 3791;
 const PATH = '/browser/v1';
 const PAIR_TTL_MS = 120_000;
+/** 单条快照硬上限：超限直接拒绝（不截断、不写库），扩展端保留原快照 */
+const MAX_UPSERT_MESSAGES = 5000;
+const MAX_UPSERT_MESSAGE_CHARS = 500_000;
 
 function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, onStatus } = {}) {
   let pair = null; // { code, expiresAt }
@@ -86,6 +90,18 @@ function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, o
           if (!WEB_SOURCES.includes(c.platform)) throw new Error('unsupported_platform');
           const source = `${c.platform}-web`;
           if (!store.isSourceEnabled(source)) return send({ type: 'ack', reqId: msg.reqId, ok: true, changed: false, skipped: 'disabled' });
+          const list = Array.isArray(c.messages) ? c.messages : [];
+          let maxLength = 0;
+          for (const m of list) {
+            const n = String((m && m.content) == null ? '' : m.content).length;
+            if (n > maxLength) maxLength = n;
+          }
+          if (list.length > MAX_UPSERT_MESSAGES || maxLength > MAX_UPSERT_MESSAGE_CHARS) {
+            return send({
+              type: 'ack', reqId: msg.reqId, ok: false, error: 'too_large',
+              count: list.length, maxLength,
+            });
+          }
           const r = store.upsertConversation({
             source,
             externalId: String(c.externalId || '').slice(0, 300),
@@ -94,14 +110,15 @@ function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, o
             authoritative: !!c.authoritative,
             align: true,
             ingestMethod: 'browser-extension',
-            messages: (Array.isArray(c.messages) ? c.messages : []).slice(0, 5000).map((m) => ({
+            capturedAt: typeof c.capturedAt === 'number' && Number.isFinite(c.capturedAt) ? c.capturedAt : undefined,
+            messages: list.map((m) => ({
               role: m.role === 'assistant' ? 'assistant' : 'user',
-              content: String(m.content ?? '').slice(0, 500_000),
+              content: String(m.content ?? ''),
               createdAt: Number.isFinite(m.createdAt) ? m.createdAt : undefined,
             })),
           });
           if (r.changed && onSaved) onSaved({ source, conversationId: r.id, added: r.added });
-          return send({ type: 'ack', reqId: msg.reqId, ok: true, changed: r.changed, added: r.added });
+          return send({ type: 'ack', reqId: msg.reqId, ok: true, changed: r.changed, added: r.added, ...(r.stale ? { stale: true } : {}) });
         } catch (e) {
           return send({ type: 'ack', reqId: msg.reqId, ok: false, error: String(e.message || e) });
         }

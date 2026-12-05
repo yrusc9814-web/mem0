@@ -1727,6 +1727,30 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(got[200].content, '新问题');
       assert.equal(got[201].content, '新回答');
     });
+    await t('2b upsert', '快照版本：旧 capturedAt 后到整条拒绝，无 capturedAt 按原逻辑且不改 snapshot_at', () => {
+      const W = (ext, answer, extra = {}) => store.upsertConversation({
+        source: 'chatgpt-web', externalId: ext, ingestMethod: 'browser-extension', align: true,
+        messages: [{ role: 'user', content: '同一个问题' }, { role: 'assistant', content: answer }], ...extra,
+      });
+      const id = W('ver-1', '旧内容', { capturedAt: 100 }).id;
+      const newer = W('ver-1', '新版内容', { capturedAt: 200 });
+      assert.deepEqual([newer.changed, newer.added], [true, 0]);
+      const stale = W('ver-1', '旧快照内容', { capturedAt: 150 });
+      assert.deepEqual([stale.changed, stale.added, stale.stale], [false, 0, true], '旧快照应整条拒绝');
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:新版内容'], '库里必须保留新版正文');
+      assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(id).snapshot_at, 200);
+
+      const legacy = W('ver-1', '旧版扩展内容');
+      assert.deepEqual([legacy.changed, legacy.added], [true, 0], '无 capturedAt 请求行为不变');
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:旧版扩展内容']);
+      assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(id).snapshot_at, 200, '无 capturedAt 不更新快照版本');
+      const stale2 = W('ver-1', '再来的旧快照', { capturedAt: 180 });
+      assert.equal(stale2.stale, true);
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:旧版扩展内容'], '库内 snapshot_at 仍挡住更旧的快照');
+      const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
+      assert.equal(cols.filter((c) => c === 'snapshot_at').length, 1, 'snapshot_at 只补一次');
+    });
+
     await t('2b upsert', '详情分页：getConversation 按 seq 区间读最近 200 条，取回顺序/总数不变', () => {
       const W = (ext, n) => store.upsertConversation({
         source: 'gemini-web', externalId: ext, ingestMethod: 'browser-extension',
@@ -2246,7 +2270,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store = Store.open(v1dir);
       assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
-      assert.equal(cols.length, 22, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count 补列，实际 ${cols.length}`);
+      assert.equal(cols.length, 23, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at 补列，实际 ${cols.length}`);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(cols.filter((c) => c === 'project_id').length, 1);
       assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 2);
@@ -2265,7 +2289,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ps = Store.open(pdir);
       const cols = ps.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'summary').length, 1);
-      assert.equal(cols.length, 22);
+      assert.equal(cols.length, 23);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(ps.db.prepare('PRAGMA user_version').get().user_version, 2);
       ps.close();
@@ -2312,6 +2336,35 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(s.deleteMemory(a.id), null);
       assert.throws(() => s.saveMemory({ group: '不存在的分组', title: 'x', body: 'y' }), /unknown memory group/);
       assert.throws(() => s.saveMemory({ group: '踩坑与经验库', title: '  ', body: 'y' }), /title required/);
+      s.close();
+    });
+
+    await t('2d 记忆卡', 'saveMemory：只改标签保留 superseded，正文变化记旧正文，删除后按原顺序/时间撤销', () => {
+      const s = freshStore();
+      const g = '踩坑与经验库';
+      const card = s.saveMemory({ group: g, title: '旧版卡片', body: 'v2', tags: ['旧'], sourceIds: ['c1'], superseded: 'v1' });
+      const tagOnly = s.saveMemory({ id: card.id, group: g, title: card.title, body: 'v2', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.deepEqual(tagOnly.tags, ['新标签']);
+      assert.equal(tagOnly.superseded, 'v1', '只改标签不得丢掉库内旧版正文');
+      const titleOnly = s.saveMemory({ id: card.id, group: g, title: '只改标题', body: 'v2', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.equal(titleOnly.superseded, 'v1', '只改标题不得丢掉库内旧版正文');
+      const bodyChanged = s.saveMemory({ id: card.id, group: g, title: titleOnly.title, body: 'v3', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel });
+      assert.equal(bodyChanged.superseded, 'v2', '正文变化且调用方没传 superseded 时，应把库内原正文存为旧版');
+      const explicitEmpty = s.saveMemory({ id: card.id, group: g, title: bodyChanged.title, body: 'v4', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel, superseded: '' });
+      assert.equal(explicitEmpty.superseded, '', '显式传空应清空旧版，供撤销恢复原样');
+      const beforeDelete = s.saveMemory({ id: card.id, group: g, title: bodyChanged.title, body: 'v4', tags: ['新标签'], sourceIds: ['c1'], originLabel: card.originLabel, superseded: 'v3' });
+      s.saveMemory({ group: g, title: '占位卡', body: 'x' });
+      const snapshot = s.deleteMemory(card.id);
+      assert.equal(snapshot.superseded, 'v3');
+      const restored = s.saveMemory({
+        id: snapshot.id, group: snapshot.group, title: snapshot.title, body: snapshot.body, tags: snapshot.tags,
+        sourceIds: snapshot.sourceIds, originLabel: snapshot.originLabel, superseded: snapshot.superseded,
+        sortOrder: snapshot.sortOrder, createdAt: snapshot.createdAt,
+      });
+      assert.equal(restored.superseded, beforeDelete.superseded, '撤销后旧版正文应恢复');
+      assert.equal(restored.sortOrder, beforeDelete.sortOrder, '撤销后排序应恢复');
+      assert.equal(restored.createdAt, beforeDelete.createdAt, '撤销后创建时间应恢复');
+      assert.deepEqual(s.listMemories({ group: g }).map((m) => m.title), ['只改标题', '占位卡'], '撤销应回到原位置而不是追加到末尾');
       s.close();
     });
 
@@ -4050,6 +4103,35 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       resetStore.close();
     });
 
+    await t('2h 自动旧会话', '新会话失败 3 次后跳过不堵旧会话；追加消息后计数清零再试一次', async () => {
+      const store = freshStore();
+      const base = 1_700_000_550_000;
+      const oldConv = addConv(store, 'idle-old', ['旧问题', '旧回答'], base);
+      let now = base + 100_000;
+      const bad = addConv(store, 'idle-bad', ['坏新问题', '坏新回答'], now + 50);
+      const org = makeOrg(store, { now: () => now, autoOldPerTick: 1 });
+      enable(org);
+      now += 200; // 新会话停更已满 idleMs=100
+      responder = (body) => (JSON.stringify(body).includes('坏新问题') ? '这不是合法 JSON' : aiReply({ summary: '旧会话整理成功' }));
+      const n0 = requests.length;
+      for (let i = 0; i < 3; i++) assert.equal(await org.checkNow(), 0, `第 ${i + 1} 次新会话失败`);
+      assert.equal(requests.length, n0 + 3, '失败未满 3 次时每轮都重试新会话');
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 3);
+      assert.equal(store.getConversation(oldConv.id, { limit: 1 }).ai_organized_at, null, '新会话未跳过时先不整理旧会话');
+
+      assert.equal(await org.checkNow(), 1, '新会话满 3 次被跳过，同一轮/下一轮旧会话能整理');
+      assert.equal(store.getConversation(oldConv.id, { limit: 1 }).ai_organized_at, now);
+      assert.equal(requests.length, n0 + 4, '第 4 次请求应是旧会话，不再请求坏新会话');
+
+      // 会话内容真的变化：失败计数清零，允许再尝试一次
+      addConv(store, 'idle-bad', ['坏新问题', '坏新回答', '追加的新问题'], now - 150);
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 0, '新增消息应清零失败计数');
+      assert.equal(await org.checkNow(), 0);
+      assert.equal(requests.length, n0 + 5, '计数清零后应再尝试一次');
+      assert.equal(Number(store.getConversation(bad.id, { limit: 1 }).ai_fail_count), 1);
+      store.close();
+    });
+
     await t('2h 自动旧会话', '失败分类与全局性失败：429/503/网络异常不计数且本轮只请求 1 次', async () => {
       assert.equal(isTransientAiError(new Error('HTTP 429 Too Many Requests')), true);
       assert.equal(isTransientAiError(new Error('HTTP 503 Service Unavailable')), true);
@@ -4239,6 +4321,47 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(after.ai_organized_at, null);
       assert.equal(after.ai_msg_watermark, 0);
       assert.deepEqual(msgs(store, conv.id), beforeMsgs);
+      store.close();
+    });
+
+    await t('2h 校验', '空 JSON / 字段名拼错 / 类型不对算失败：不写结果不推水位；最小合法结果成功', async () => {
+      const store = freshStore();
+      const base = 1_700_000_650_000;
+      const conv = addConv(store, 'validate-json', ['校验问题', '校验回答'], base);
+      const org = makeOrg(store, { now: () => base + 1000 });
+      enable(org);
+      const before = store.getConversation(conv.id, { limit: 5 });
+      const n0 = requests.length;
+      const failOnce = async (payload, expected) => {
+        responder = () => payload;
+        assert.equal(await org.organizeConversation(conv.id), null);
+        const row = store.getConversation(conv.id, { limit: 5 });
+        assert.equal(row.ai_msg_watermark, 0, '失败不得推进水位');
+        assert.equal(row.ai_organized_at, null, '失败不得标记已整理');
+        assert.equal(Number(row.ai_fail_count), expected, '会话自身失败应计数');
+        assert.equal(row.title, before.title, '失败不得改标题');
+        assert.equal(row.summary, before.summary, '失败不得写摘要');
+        assert.equal(row.decisions_json, before.decisions_json, '失败不得写结论');
+        assert.equal(row.next_step, before.next_step, '失败不得写待办');
+        assert.equal(store.listProjects({ includeArchived: true }).length, 0, '失败不得合并/新建事项');
+        assert.equal(store.listMemories({ group: '踩坑与经验库' }).length, 0, '失败不得写踩坑卡');
+        if (expected < 3) {
+          assert.ok(store.listAiIdleCandidates({ watermark: 0, idleBefore: base + 1000 }).some((c) => c.id === conv.id), '失败未满 3 次时仍在候选里可重试');
+        }
+      };
+      await failOnce('{}', 1);
+      await failOnce({ sumary: '字段名拼错', decisions: [] }, 2);
+      await failOnce({ summary: '类型不对', decisions: 'not-array' }, 3);
+
+      responder = () => ({ summary: '最小合法摘要', decisions: [] });
+      const r = await org.organizeConversation(conv.id);
+      assert.ok(r, '只有摘要、数组为空应视为成功');
+      const row = store.getConversation(conv.id, { limit: 5 });
+      assert.equal(row.summary, '最小合法摘要');
+      assert.equal(row.ai_msg_watermark, 2, '合法结果应推进水位');
+      assert.equal(row.ai_organized_at, base + 1000);
+      assert.equal(Number(row.ai_fail_count), 0, '成功后失败计数清零');
+      assert.equal(requests.length, n0 + 4);
       store.close();
     });
 
@@ -5026,6 +5149,49 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         c.send('x'.repeat(17 * 1024 * 1024));
         const cl = await c.closed(5000); assert.equal(cl && cl.code, 1009);
         const d = await open(); d.send(hello({ token })); assert.equal((await d.next()).type, 'welcome'); d.ws.close();
+      });
+      await t('4 bridge', 'upsert 超限不截断：>5000 条 / 单条 >500000 字拒绝且库里无半截写入', async () => {
+        const c = await open(); c.send(hello({ token })); assert.equal((await c.next()).type, 'welcome');
+        const mk = (externalId, count, len) => ({
+          platform: 'chatgpt', externalId,
+          messages: Array.from({ length: count }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: len ? 'x'.repeat(len) : `m${i}` })),
+        });
+        const rowOf = (externalId) => store.db.prepare("SELECT message_count FROM conversations WHERE source='chatgpt-web' AND external_id=?").get(externalId);
+
+        c.send({ type: 'upsert', reqId: 201, conversation: mk('limit-5000', 5000, 0) });
+        let a = await c.next(); assert.equal(a.ok, true, JSON.stringify(a)); assert.equal(rowOf('limit-5000').message_count, 5000);
+
+        c.send({ type: 'upsert', reqId: 202, conversation: mk('limit-5001', 5001, 0) });
+        a = await c.next(); assert.equal(a.ok, false); assert.equal(a.error, 'too_large'); assert.equal(a.count, 5001); assert.equal(a.maxLength, 5);
+        assert.equal(rowOf('limit-5001'), undefined, '超限请求不得写库');
+
+        c.send({ type: 'upsert', reqId: 203, conversation: mk('limit-char-ok', 1, 500000) });
+        a = await c.next(); assert.equal(a.ok, true, JSON.stringify(a)); assert.equal(rowOf('limit-char-ok').message_count, 1);
+
+        c.send({ type: 'upsert', reqId: 204, conversation: mk('limit-char-bad', 1, 500001) });
+        a = await c.next(); assert.equal(a.ok, false); assert.equal(a.error, 'too_large'); assert.equal(a.count, 1); assert.equal(a.maxLength, 500001);
+        assert.equal(rowOf('limit-char-bad'), undefined, '超长正文不得截断入库');
+        c.ws.close();
+      });
+      await t('4 bridge', '旧 capturedAt 快照后到：ack stale、库内正文不回退；无 capturedAt 按原逻辑', async () => {
+        const c = await open(); c.send(hello({ token })); assert.equal((await c.next()).type, 'welcome');
+        const payload = (answer, extra = {}) => ({
+          platform: 'claude', externalId: 'stale-1',
+          messages: [{ role: 'user', content: '同一个问题' }, { role: 'assistant', content: answer }], ...extra,
+        });
+        c.send({ type: 'upsert', reqId: 301, conversation: payload('新版回答', { capturedAt: 200 }) });
+        let a = await c.next(); assert.equal(a.ok, true); assert.equal(a.changed, true);
+        c.send({ type: 'upsert', reqId: 302, conversation: payload('旧版回答', { capturedAt: 100 }) });
+        a = await c.next(); assert.deepEqual([a.ok, a.changed, a.stale], [true, false, true], JSON.stringify(a));
+        const conv = store.getConversation(store.db.prepare("SELECT id FROM conversations WHERE source='claude-web' AND external_id='stale-1'").get().id, { limit: 10 });
+        assert.deepEqual(conv.messages.map((m) => m.content), ['同一个问题', '新版回答'], '旧快照不得覆盖新版');
+        assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(conv.id).snapshot_at, 200);
+        c.send({ type: 'upsert', reqId: 303, conversation: payload('无版本回答') });
+        a = await c.next(); assert.equal(a.ok, true); assert.equal(a.changed, true);
+        const conv2 = store.getConversation(conv.id, { limit: 10 });
+        assert.deepEqual(conv2.messages.map((m) => m.content), ['同一个问题', '无版本回答'], '无 capturedAt 行为不变');
+        assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(conv.id).snapshot_at, 200, '无 capturedAt 不更新 snapshot_at');
+        c.ws.close();
       });
       await t('4 bridge', '10 秒未认证自动断开', async () => {
         const c = await open();

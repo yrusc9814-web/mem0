@@ -573,7 +573,7 @@ await T('bridge', '不被支持的快照会永远留在队列里、每次重连�
     await c.enqueue(conv(7, 100)); await c.enqueue(conv(7, 200));
     // 同一 key 同时最多 1 个在途，第二份等第一份 ack 后再发
     await until(() => got.length === 1, 2000, '1 upsert');
-    assert.ok(!('capturedAt' in got[0].conversation), 'capturedAt 不应发给桌面端');
+    assert.equal(got[0].conversation.capturedAt, 100, 'capturedAt 必须随快照发给桌面端，供版本比较');
     ack(got[0].reqId);
     await until(() => got.length === 2, 2000, '2nd upsert after ack');
     assert.equal(S.mem['q:chatgpt:e7'].capturedAt, 200);

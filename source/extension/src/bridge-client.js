@@ -6,7 +6,8 @@
  * 另用一个小索引 qidx 记录每个会话的 capturedAt 和字节数；数量、预算、淘汰只看索引，
  * 不整份读写队列。桌面端没开时先存着，连上后补发；收到 ack ok 才从队列删除。
  * 补发分批进行：每批最多 20 条，等本批 ack（或 30 秒超时）后再发下一批；
- * 同一会话同时最多 1 个在途，在途期间的新快照只记最新一份，等 ack 后再发。
+ * 每批发送前重新读一次该批快照，等待期间已产生/确认的新版不会被开头读到的旧快照覆盖。
+ * 同一会话同时最多 1 个在途，在途期间的新快照只记最新一份，等 ack 后再发；capturedAt 随快照上报给桌面端做版本比较。
  */
 export const PROTOCOL = 1;
 export const DEFAULT_URL = 'ws://127.0.0.1:3791/browser/v1';
@@ -19,6 +20,10 @@ export const MAX_BUFFERED = 8 * 1024 * 1024;
 const BUFFER_POLL_MS = 50;
 const QUEUE_INDEX = 'qidx';
 const LEGACY_QUEUE = 'queue';
+/** 桌面端拒绝写入时给用户看的中文原因（ok:false 不删队列，等下次重连/采集再试） */
+const ACK_ERROR_TEXT = {
+  too_large: '这段会话太长，桌面端暂时存不下，原内容已保留在扩展里',
+};
 
 const queueKey = (conv) => `q:${conv.platform}:${conv.externalId}`;
 export const snapshotBytes = (conv) => JSON.stringify(conv).length * 2;
@@ -288,7 +293,7 @@ export class BridgeClient {
           });
         } else {
           this.latestPending.delete(key);
-          this.lastError = msg.error;
+          this.lastError = ACK_ERROR_TEXT[msg.error] || msg.error;
         }
       } finally {
         this.settle(sent);
@@ -342,22 +347,21 @@ export class BridgeClient {
     const qidx = (await this.storage.get([QUEUE_INDEX]))[QUEUE_INDEX] || {};
     const keys = Object.keys(qidx);
     if (!keys.length) return;
-    const snapshots = await this.storage.get(keys);
-    const items = [];
-    for (const key of keys) {
-      const conv = snapshots[key];
-      if (!conv) continue;
-      if (this.inflightByKey.has(key)) continue; // 在途的等 ack 后再发最新
-      items.push({ key, conv });
-    }
-    for (let i = 0; i < items.length; i += this.batchSize) {
+    for (let i = 0; i < keys.length; i += this.batchSize) {
       await this.waitWhileBuffered(gen);
       if (!this.liveSocket() || this.connGen !== gen) return;
-      const batch = items.slice(i, i + this.batchSize);
+      const batchKeys = keys.slice(i, i + this.batchSize);
+      // 等待上一批 ACK 期间，本批里的会话可能已产生更新快照（甚至已单独确认并清出队列）；
+      // 发送前必须重新读索引与最新快照，不能复用 runFlush 开头那份旧数据。
+      const latestIdx = (await this.storage.get([QUEUE_INDEX]))[QUEUE_INDEX] || {};
+      const liveKeys = batchKeys.filter((key) => latestIdx[key] && !this.inflightByKey.has(key));
+      if (!liveKeys.length) continue; // 本批已全部清出队列或在途：直接看下一批，不提前结束补发
+      const snapshots = await this.storage.get(liveKeys);
       const reqIds = [];
-      for (const { key, conv } of batch) {
-        // 本批内/等待期间同 key 已排上就跳过，保证同一 key 同时最多 1 个在途
-        if (this.inflightByKey.has(key)) continue;
+      for (const key of liveKeys) {
+        const conv = snapshots[key];
+        if (!conv) continue; // 已不在队列：跳过，绝不把旧快照补发出去
+        if (this.inflightByKey.has(key)) continue; // 本批内/等待期间同 key 已排上就跳过
         const reqId = this.send(key, conv);
         if (reqId) reqIds.push(reqId);
       }
@@ -432,9 +436,9 @@ export class BridgeClient {
     entry.timer = setTimeout(() => this.onAckTimeout(reqId), this.ackTimeout);
     this.inflight.set(reqId, entry);
     this.inflightByKey.set(key, reqId);
-    const { capturedAt, ...payload } = conv;
     try {
-      ws.send(JSON.stringify({ type: 'upsert', reqId, conversation: payload }));
+      // capturedAt 随 conversation 一起发给桌面端，供桌面端做「旧快照不覆盖新版」比较
+      ws.send(JSON.stringify({ type: 'upsert', reqId, conversation: conv }));
     } catch {
       this.takeInflight(reqId);
       return null;

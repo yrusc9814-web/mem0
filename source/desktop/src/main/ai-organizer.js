@@ -548,6 +548,66 @@ function nonEmptyString(value) {
   return value == null ? '' : String(value).trim();
 }
 
+/** 数组字段：缺省可视为空数组，但给了就必须是字符串数组 */
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((x) => typeof x === 'string');
+}
+
+/**
+ * 从踩坑卡对象提取标题与正文（兼容 0.6.1 引入的别名）。
+ * 自动整理校验与实际写入共用同一套规则，避免「校验通过但写不出卡」或反之。
+ */
+function pitfallCardFields(card) {
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return { title: '', body: '' };
+  const firstStr = (...vs) => vs.map(nonEmptyString).find(Boolean) || '';
+  let body = firstStr(card.body, card.content, card.description);
+  if (!body) {
+    // 模型拆成「问题 + 修复」两段时拼成完整正文；只给 solution/fix 一段时直接用它
+    const problem = firstStr(card.problem, card.rootCause, card.issue);
+    const fix = firstStr(card.fix, card.solution, card.resolution);
+    body = problem && fix ? `${problem} → ${fix}` : fix;
+  }
+  let title = firstStr(card.title, card.name, card.summary).slice(0, 120);
+  if (!title && body) title = deriveShortTitle(body).slice(0, 120);
+  return { title, body };
+}
+
+/**
+ * 校验模型返回的整理结果是否满足 buildOrganizePrompt 要求的字段名与类型：
+ * - summary 必须是非空字符串；shortTitle 可选，但给了也必须非空字符串；
+ * - decisions / addedDecisions / addedRejected / tags：可选，给了必须是字符串数组；
+ * - nextStep 等字符串字段给了必须是字符串；
+ * - projectMatch 可选；给了必须是对象且 action 为 none/existing/new；
+ * - pitfallCard 可选；null 或对象，对象必须能提取出非空 title/body。
+ * 未知字段（模型偶尔多给的 cards/memories 等）忽略，不因此判失败。
+ */
+function isValidOrganizeResult(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (typeof data.summary !== 'string' || !data.summary.trim()) return false;
+  if (data.shortTitle !== undefined && (typeof data.shortTitle !== 'string' || !data.shortTitle.trim())) return false;
+  if (data.decisions !== undefined && !isStringArray(data.decisions)) return false;
+  if (data.nextStep !== undefined && typeof data.nextStep !== 'string') return false;
+  if (data.projectMatch !== undefined) {
+    const pm = data.projectMatch;
+    if (!pm || typeof pm !== 'object' || Array.isArray(pm)) return false;
+    if (typeof pm.action !== 'string' || !['none', 'existing', 'new'].includes(pm.action.toLowerCase())) return false;
+    for (const k of ['projectId', 'newProjectName', 'state', 'progress', 'nextStep']) {
+      if (pm[k] !== undefined && typeof pm[k] !== 'string') return false;
+    }
+    for (const k of ['addedDecisions', 'addedRejected']) {
+      if (pm[k] !== undefined && !isStringArray(pm[k])) return false;
+    }
+  }
+  if (data.pitfallCard !== undefined && data.pitfallCard !== null) {
+    const pc = data.pitfallCard;
+    if (!pc || typeof pc !== 'object' || Array.isArray(pc)) return false;
+    if (pc.tags !== undefined && !isStringArray(pc.tags)) return false;
+    const { title, body } = pitfallCardFields(pc);
+    if (!title || !body) return false;
+  }
+  return true;
+}
+
 /**
  * 构造自动整理的用户 Prompt（纯函数，便于单测）。
  * 明确列出完整 JSON 结构与全部子字段，并保留活跃推进事项列表与对话原文。
@@ -1834,8 +1894,9 @@ class AiOrganizer {
         { role: 'user', content: prompt },
       ]);
       const data = parseLLMJson(text);
-      if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        // 模型返回了但解析不出合法 JSON 对象：算这个会话自己的失败
+      if (!isValidOrganizeResult(data)) {
+        // 模型返回空 JSON / 字段名拼错 / 字段类型不对：算这个会话自己的失败，
+        // 不推进水位、不写任何整理结果（也不合并事项/写踩坑卡）
         this._lastFailTransient = false;
         this._bumpAiFail(id);
         return null;
@@ -1965,16 +2026,7 @@ class AiOrganizer {
   _applyPitfallCard(conv, card) {
     if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
     // 兼容模型返回的多种字段名：正文/标题任一为空即视为无效卡
-    const firstStr = (...vs) => vs.map(nonEmptyString).find(Boolean) || '';
-    let body = firstStr(card.body, card.content, card.description);
-    if (!body) {
-      // 模型拆成「问题 + 修复」两段时拼成完整正文；只给 solution/fix 一段时直接用它
-      const problem = firstStr(card.problem, card.rootCause, card.issue);
-      const fix = firstStr(card.fix, card.solution, card.resolution);
-      body = problem && fix ? `${problem} → ${fix}` : fix;
-    }
-    let title = firstStr(card.title, card.name, card.summary).slice(0, 120);
-    if (!title && body) title = deriveShortTitle(body).slice(0, 120);
+    const { title, body } = pitfallCardFields(card);
     if (!title || !body) return null;
     const group = AI_PITFALL_GROUP;
     const tags = normalizeStringList(card.tags).slice(0, 20);

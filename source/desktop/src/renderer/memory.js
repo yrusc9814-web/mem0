@@ -379,9 +379,14 @@
   async function removeCard(m) {
     const r = await guarded(() => mem0.deleteMemory(m.id));
     if (!r) return;
+    const snap = r.memory && r.memory.id ? r.memory : r;
     setState(r.state); renderMemory();
     toast(`已删除「${m.title}」`, async () => {
-      const back = await guarded(() => mem0.saveMemory({ id: m.id, group: m.group, title: m.title, body: m.body, tags: m.tags, sourceIds: m.sourceIds, originLabel: m.originLabel }), '已恢复');
+      const back = await guarded(() => mem0.saveMemory({
+        id: snap.id || m.id, group: snap.group || m.group, title: snap.title || m.title, body: snap.body, tags: snap.tags,
+        sourceIds: snap.sourceIds, originLabel: snap.originLabel, superseded: snap.superseded,
+        sortOrder: snap.sortOrder, createdAt: snap.createdAt,
+      }), '已恢复');
       if (back) { setState(back.state); renderMemory(); }
     });
   }
