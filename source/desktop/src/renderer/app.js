@@ -407,9 +407,34 @@ let outlineCleanup = null;
 function workspaceTip(path) {
   const btnCopy = h('button', { class: 'ws-path', type: 'button', title: '点击复制路径' }, h('span', { class: 'mono' }, path), icon('copy', 'i-copy'), icon('check', 'i-check'));
   btnCopy.addEventListener('click', flashCopied(btnCopy, path));
-  return h('span', { class: 'ws-tip' },
-    h('button', { class: 'ws-btn', type: 'button', 'aria-label': '工作区路径', 'aria-describedby': 'ws-pop' }, icon('help')),
-    h('span', { class: 'pop ws-pop', id: 'ws-pop', role: 'tooltip' }, btnCopy));
+  const wsBtn = h('button', { class: 'ws-btn', type: 'button', 'aria-label': '工作区路径', 'aria-describedby': 'ws-pop' }, icon('help'));
+  const pop = h('span', { class: 'pop ws-pop', id: 'ws-pop', role: 'tooltip' }, btnCopy);
+  const tip = h('span', { class: 'ws-tip' }, wsBtn, pop);
+  // 气泡 position: fixed + 打开时按视口夹取，长路径不会被详情栏 overflow:hidden 裁掉，也不会越出窗口左右边缘
+  const place = () => {
+    if (!pop.isConnected) return;
+    const a = wsBtn.getBoundingClientRect();
+    const margin = 12; const gap = 8;
+    const width = Math.min(pop.offsetWidth || Math.min(460, window.innerWidth - margin * 2), window.innerWidth - margin * 2);
+    const height = pop.offsetHeight || 60;
+    let left = a.left + a.width / 2 - width / 2;
+    left = Math.max(margin, Math.min(left, window.innerWidth - margin - width));
+    let top = a.bottom + gap;
+    if (top + height > window.innerHeight - margin) {
+      const above = a.top - gap - height;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - margin - height);
+    }
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    // 小三角始终指向问号按钮中心，同时夹在气泡内部
+    const arrow = a.left + a.width / 2 - left;
+    pop.style.setProperty('--ws-arrow', `${Math.max(8, Math.min(width - 8, arrow))}px`);
+  };
+  tip.addEventListener('mouseenter', place);
+  tip.addEventListener('focusin', place);
+  const reflow = () => { if (tip.matches(':hover') || tip.contains(document.activeElement)) place(); };
+  window.addEventListener('resize', reflow);
+  return tip;
 }
 function pluginPill() {
   return h('span', { class: 'plugin-pill' }, '由', h('span', { class: 'pp-in' }, brandMark('pp-mark'), '浏览器插件'), '存下');
