@@ -8,7 +8,8 @@
  * 协议（JSON 文本帧）：
  *   插件 → 桌面  { type:'hello', protocol:1, token?, pairCode?, extensionId, extensionVersion }
  *   桌面 → 插件  { type:'welcome', token?, desktopVersion } | { type:'error', code }
- *   插件 → 桌面  { type:'upsert', reqId, conversation:{ platform, externalId, title, url, messages:[{role,content,createdAt}], authoritative } }
+ *   插件 → 桌面  { type:'upsert', reqId, conversation:{ platform, externalId, title, url, messages:[{role,content,createdAt}], authoritative, capturedAt? } }
+ *                 capturedAt 为快照版本；桌面端据此拒绝后到的旧快照（ack stale:true）
  *   桌面 → 插件  { type:'ack', reqId, ok, changed, added, error? }
  *   插件 → 桌面  { type:'ping' }  桌面 → 插件 { type:'pong' }
  */
@@ -109,6 +110,7 @@ function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, o
             authoritative: !!c.authoritative,
             align: true,
             ingestMethod: 'browser-extension',
+            capturedAt: typeof c.capturedAt === 'number' && Number.isFinite(c.capturedAt) ? c.capturedAt : undefined,
             messages: list.map((m) => ({
               role: m.role === 'assistant' ? 'assistant' : 'user',
               content: String(m.content ?? ''),
@@ -116,7 +118,7 @@ function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, o
             })),
           });
           if (r.changed && onSaved) onSaved({ source, conversationId: r.id, added: r.added });
-          return send({ type: 'ack', reqId: msg.reqId, ok: true, changed: r.changed, added: r.added });
+          return send({ type: 'ack', reqId: msg.reqId, ok: true, changed: r.changed, added: r.added, ...(r.stale ? { stale: true } : {}) });
         } catch (e) {
           return send({ type: 'ack', reqId: msg.reqId, ok: false, error: String(e.message || e) });
         }

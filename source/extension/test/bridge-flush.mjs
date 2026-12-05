@@ -9,6 +9,13 @@ async function T(name, fn) {
   console.log(`✓ 补发批次 ${name}`);
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms = 2000, what = 'condition') => {
+  const t = Date.now();
+  while (!(await fn())) {
+    if (Date.now() - t > ms) throw new Error('timeout waiting for ' + what);
+    await wait(10);
+  }
+};
 const conv = (id, capturedAt = 1, platform = 'chatgpt') => ({
   platform, externalId: id, title: `T${id}`, url: `https://chatgpt.com/c/${id}`,
   messages: [{ role: 'user', content: `问题 ${id}` }], capturedAt,
@@ -233,6 +240,53 @@ await T('替换连接只清理属于旧 socket 的条目，不误清其它 socke
   assert.equal(storage.mem.qidx[qkey('bytes')].bytes, snapshotBytes(conv('bytes', 7)));
   c.ws = null;
 }
+
+// ---------- 第二批发送前重读：等待 ACK 期间已确认的新版不能被旧快照覆盖 ----------
+await T('第二批发送前重读队列：等待 ACK 期间已确认的新版不会被旧快照覆盖', async () => {
+  const initial = { token: 't', qidx: {} };
+  for (let i = 0; i < 25; i++) {
+    const key = qkey('e' + i);
+    initial[key] = conv('e' + i, i + 1);
+    initial.qidx[key] = { capturedAt: i + 1, bytes: snapshotBytes(initial[key]) };
+  }
+  const storage = memStorage(initial);
+  const c = new BridgeClient({ WebSocket: IdleWS, storage });
+  await c.ready;
+  c.state = 'connected';
+  const frames = [];
+  let autoAck = false;
+  const ws = {
+    readyState: 1, bufferedAmount: 0,
+    send(d) {
+      const f = JSON.parse(d);
+      frames.push(f);
+      if (autoAck) setTimeout(() => c.onMessage(ws, JSON.stringify({ type: 'ack', reqId: f.reqId, ok: true, changed: true })), 0);
+    },
+    close() {},
+  };
+  c.ws = ws;
+  const running = c.flush();
+  await until(() => frames.length === 20, 2000, '第一批 20 条');
+  // 第一批还在等 ACK：第二批里的 e22 产生更新快照并立即单独送达、确认
+  await c.enqueue({ ...conv('e22', 200), title: '新版 e22' });
+  assert.equal(frames.length, 21, '新版应实时单独发送');
+  assert.equal(frames[20].conversation.externalId, 'e22');
+  assert.equal(frames[20].conversation.capturedAt, 200);
+  await c.onMessage(ws, JSON.stringify({ type: 'ack', reqId: frames[20].reqId, ok: true, changed: true }));
+  assert.equal(storage.mem.qidx[qkey('e22')], undefined, '新版确认后应清出队列');
+  // 再确认第一批；随后第二批只能发仍在队列里的 e20/e21/e23/e24
+  autoAck = true;
+  for (const f of frames.slice(0, 20)) await c.onMessage(ws, JSON.stringify({ type: 'ack', reqId: f.reqId, ok: true, changed: true }));
+  await running;
+  const e22Frames = frames.filter((f) => f.conversation.externalId === 'e22');
+  assert.equal(e22Frames.length, 1, `e22 应只发最新一版，实际发了 ${e22Frames.length} 次`);
+  assert.equal(e22Frames[0].conversation.capturedAt, 200);
+  assert.equal(e22Frames[0].conversation.title, '新版 e22');
+  assert.deepEqual(Object.keys(storage.mem.qidx), [], '最终队列应为空');
+  assert.equal(c.inflight.size, 0);
+  c.ws = null;
+  c.cleanupSocket(ws);
+});
 
 // ---------- 桌面端拒绝 too_large：保留原快照、中文提示、不快速自动重发 ----------
 await T('ack ok:false too_large：快照留在队列、lastError 中文直白、不立即重发', async () => {

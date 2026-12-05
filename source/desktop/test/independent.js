@@ -1727,6 +1727,30 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(got[200].content, '新问题');
       assert.equal(got[201].content, '新回答');
     });
+    await t('2b upsert', '快照版本：旧 capturedAt 后到整条拒绝，无 capturedAt 按原逻辑且不改 snapshot_at', () => {
+      const W = (ext, answer, extra = {}) => store.upsertConversation({
+        source: 'chatgpt-web', externalId: ext, ingestMethod: 'browser-extension', align: true,
+        messages: [{ role: 'user', content: '同一个问题' }, { role: 'assistant', content: answer }], ...extra,
+      });
+      const id = W('ver-1', '旧内容', { capturedAt: 100 }).id;
+      const newer = W('ver-1', '新版内容', { capturedAt: 200 });
+      assert.deepEqual([newer.changed, newer.added], [true, 0]);
+      const stale = W('ver-1', '旧快照内容', { capturedAt: 150 });
+      assert.deepEqual([stale.changed, stale.added, stale.stale], [false, 0, true], '旧快照应整条拒绝');
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:新版内容'], '库里必须保留新版正文');
+      assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(id).snapshot_at, 200);
+
+      const legacy = W('ver-1', '旧版扩展内容');
+      assert.deepEqual([legacy.changed, legacy.added], [true, 0], '无 capturedAt 请求行为不变');
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:旧版扩展内容']);
+      assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(id).snapshot_at, 200, '无 capturedAt 不更新快照版本');
+      const stale2 = W('ver-1', '再来的旧快照', { capturedAt: 180 });
+      assert.equal(stale2.stale, true);
+      assert.deepEqual(msgs(store, id).map((m) => `${m.role}:${m.content}`), ['user:同一个问题', 'assistant:旧版扩展内容'], '库内 snapshot_at 仍挡住更旧的快照');
+      const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
+      assert.equal(cols.filter((c) => c === 'snapshot_at').length, 1, 'snapshot_at 只补一次');
+    });
+
     await t('2b upsert', '详情分页：getConversation 按 seq 区间读最近 200 条，取回顺序/总数不变', () => {
       const W = (ext, n) => store.upsertConversation({
         source: 'gemini-web', externalId: ext, ingestMethod: 'browser-extension',
@@ -2246,7 +2270,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store = Store.open(v1dir);
       assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
-      assert.equal(cols.length, 22, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count 补列，实际 ${cols.length}`);
+      assert.equal(cols.length, 23, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at 补列，实际 ${cols.length}`);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(cols.filter((c) => c === 'project_id').length, 1);
       assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 2);
@@ -2265,7 +2289,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ps = Store.open(pdir);
       const cols = ps.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'summary').length, 1);
-      assert.equal(cols.length, 22);
+      assert.equal(cols.length, 23);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(ps.db.prepare('PRAGMA user_version').get().user_version, 2);
       ps.close();
@@ -5077,6 +5101,26 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         c.send({ type: 'upsert', reqId: 204, conversation: mk('limit-char-bad', 1, 500001) });
         a = await c.next(); assert.equal(a.ok, false); assert.equal(a.error, 'too_large'); assert.equal(a.count, 1); assert.equal(a.maxLength, 500001);
         assert.equal(rowOf('limit-char-bad'), undefined, '超长正文不得截断入库');
+        c.ws.close();
+      });
+      await t('4 bridge', '旧 capturedAt 快照后到：ack stale、库内正文不回退；无 capturedAt 按原逻辑', async () => {
+        const c = await open(); c.send(hello({ token })); assert.equal((await c.next()).type, 'welcome');
+        const payload = (answer, extra = {}) => ({
+          platform: 'claude', externalId: 'stale-1',
+          messages: [{ role: 'user', content: '同一个问题' }, { role: 'assistant', content: answer }], ...extra,
+        });
+        c.send({ type: 'upsert', reqId: 301, conversation: payload('新版回答', { capturedAt: 200 }) });
+        let a = await c.next(); assert.equal(a.ok, true); assert.equal(a.changed, true);
+        c.send({ type: 'upsert', reqId: 302, conversation: payload('旧版回答', { capturedAt: 100 }) });
+        a = await c.next(); assert.deepEqual([a.ok, a.changed, a.stale], [true, false, true], JSON.stringify(a));
+        const conv = store.getConversation(store.db.prepare("SELECT id FROM conversations WHERE source='claude-web' AND external_id='stale-1'").get().id, { limit: 10 });
+        assert.deepEqual(conv.messages.map((m) => m.content), ['同一个问题', '新版回答'], '旧快照不得覆盖新版');
+        assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(conv.id).snapshot_at, 200);
+        c.send({ type: 'upsert', reqId: 303, conversation: payload('无版本回答') });
+        a = await c.next(); assert.equal(a.ok, true); assert.equal(a.changed, true);
+        const conv2 = store.getConversation(conv.id, { limit: 10 });
+        assert.deepEqual(conv2.messages.map((m) => m.content), ['同一个问题', '无版本回答'], '无 capturedAt 行为不变');
+        assert.equal(store.db.prepare('SELECT snapshot_at FROM conversations WHERE id = ?').get(conv.id).snapshot_at, 200, '无 capturedAt 不更新 snapshot_at');
         c.ws.close();
       });
       await t('4 bridge', '10 秒未认证自动断开', async () => {
