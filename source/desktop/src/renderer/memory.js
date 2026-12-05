@@ -52,12 +52,46 @@
     toastTimer = setTimeout(() => el.remove(), undoFn ? 5000 : 2200);
   }
 
-  /** 点外部 / Esc 关闭的小浮层（复用 app.js 的 openPops） */
-  function popover(anchorWrap, pop) {
+  /** 菜单按视口夹取：窄/矮窗口下列表不顶出窗口，高度不够就向上翻，内容自身滚动 */
+  function fitFixedMenu(pop, anchor) {
+    if (!pop || !pop.isConnected) return;
+    const margin = 12; const gap = 6;
+    const a = anchor.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const width = Math.max(200, Math.min(a.width, vw - margin * 2));
+    const below = vh - margin - (a.bottom + gap);
+    const above = a.top - gap - margin;
+    let height; let top;
+    if (below >= 160 || below >= above) { height = Math.min(460, below); top = a.bottom + gap; }
+    else { height = Math.min(460, above); top = a.top - gap - height; }
+    height = Math.max(96, Math.min(height, vh - margin * 2));
+    pop.style.position = 'fixed';
+    pop.style.right = 'auto';
+    pop.style.bottom = 'auto';
+    pop.style.left = `${Math.max(margin, Math.min(a.left, vw - margin - width))}px`;
+    pop.style.top = `${Math.max(margin, Math.min(top, vh - margin - height))}px`;
+    pop.style.width = `${width}px`;
+    pop.style.maxHeight = `${height}px`;
+  }
+
+  /** 点外部 / Esc 关闭的小浮层（复用 app.js 的 openPops）；place 用于需要按视口夹取的菜单 */
+  function popover(anchorWrap, pop, place) {
+    const reflow = () => { try { if (place && !pop.classList.contains('hidden')) place(pop, anchorWrap); } catch { /* 位置算不出来时保持 CSS 默认 */ } };
     const ctl = {
       root: anchorWrap,
-      open() { pop.classList.remove('hidden'); anchorWrap.classList.add('pop-open'); openPops.add(ctl); },
-      close() { pop.classList.add('hidden'); anchorWrap.classList.remove('pop-open'); openPops.delete(ctl); },
+      _reflow: null,
+      open() {
+        pop.classList.remove('hidden'); anchorWrap.classList.add('pop-open'); openPops.add(ctl);
+        if (place) {
+          if (!ctl._reflow) { ctl._reflow = reflow; window.addEventListener('resize', reflow); window.addEventListener('scroll', reflow, true); }
+          reflow();
+        }
+      },
+      close() {
+        pop.classList.add('hidden'); anchorWrap.classList.remove('pop-open'); openPops.delete(ctl);
+        if (ctl._reflow) { window.removeEventListener('resize', reflow); window.removeEventListener('scroll', reflow, true); ctl._reflow = null; }
+      },
       toggle() { if (pop.classList.contains('hidden')) ctl.open(); else ctl.close(); },
     };
     pop.classList.add('hidden');
@@ -983,7 +1017,7 @@
       h('div', { class: 'pop-inline-input' }, modelFilter), modelList);
     const fetchBtn = h('button', { class: 'btn ai-fetch-btn', type: 'button', disabled: aiDraft.modelsLoading }, aiDraft.modelsLoading ? '获取中…' : '获取模型');
     const modelWrap = h('div', { class: 'ai-model-wrap' }, modelIn, fetchBtn, modelPop);
-    const modelCtl = popover(modelWrap, modelPop);
+    const modelCtl = popover(modelWrap, modelPop, fitFixedMenu);
     const pickModel = (m) => {
       const id = String((m && m.id) || '').trim();
       if (!id) return;
