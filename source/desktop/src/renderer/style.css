@@ -180,7 +180,8 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .mi .all-ico { width: 14px; height: 14px; color: var(--muted); }
 .mi-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mi-main .src-label, .mi-main > .src-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mi .ct { margin-left: auto; color: var(--muted); font-size: 12px; padding-left: 8px; }
+.mi-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mi .ct { margin-left: auto; flex-shrink: 0; color: var(--muted); font-size: 12px; padding-left: 8px; }
 .menu .sep { height: .5px; background: var(--line); margin: 4px 6px; }
 :root[data-theme=dark] .menu .sep { background: rgba(255,255,255,.1); }
 .menu .gh { font-size: 11.5px; color: var(--muted); padding: 4px 8px 2px 38px; }

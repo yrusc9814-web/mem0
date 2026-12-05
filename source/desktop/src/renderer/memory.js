@@ -63,8 +63,12 @@
     pop.classList.add('hidden');
     return ctl;
   }
-  const menuItem = (label, onclick, ico, on) => h('button', { class: `mi ${on ? 'on' : ''}`, type: 'button', onclick },
-    h('span', { class: 'ck' }, on ? icon('check') : (ico ? icon(ico) : null)), h('span', { class: 'mi-main' }, label));
+  // 所有 .mi 行固定 3 个子元素（勾选 / 图标 / 文字），与 style.css 的 3 列网格一一对应；
+  // 没有图标也保留空的 .lg-ico 占位，文字统一进 col 3，禁止再按容器局部改 grid-template-columns。
+  const menuItem = (label, onclick, ico, on) => h('button', { class: `mi ${on ? 'on' : ''}`, type: 'button', onclick, title: String(label) },
+    h('span', { class: 'ck' }, on ? icon('check') : null),
+    h('span', { class: 'lg-ico' }, !on && ico ? icon(ico) : null),
+    h('span', { class: 'mi-main' }, h('span', { class: 'mi-label' }, label)));
 
   async function guarded(fn, okMsg) {
     try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(`操作失败：${(e && e.message) || e}`); return null; }
@@ -1001,6 +1005,7 @@
         const on = m.id === (aiDraft.model || preset.model);
         return h('button', { class: `mi ${on ? 'on' : ''}`, type: 'button', title: m.id, onclick: () => pickModel(m) },
           h('span', { class: 'ck' }, on ? icon('check') : null),
+          h('span', { class: 'lg-ico' }),
           h('span', { class: 'mi-main' }, h('span', { class: 'src-name' }, m.id)));
       }));
     };
