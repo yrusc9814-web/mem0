@@ -2261,6 +2261,19 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         const ok = await client.callTool({ name: 'recall', arguments: { query: '"(NEAR*' } });
         assert.ok(!ok.isError);
       });
+      await t('3 mcp', 'save_memory project：不存在但形如事项 ID 的 UUID 报错且不新建；普通新名称仍新建', async () => {
+        const before = store.listProjects({ includeArchived: true }).length;
+        const ghost = '00000000-0000-4000-8000-000000000000';
+        const bad = await client.callTool({ name: 'save_memory', arguments: { target_type: 'project', project: ghost } });
+        assert.equal(bad.isError, true);
+        assert.match(bad.content[0].text, /事项不存在或已被合并\/删除/);
+        assert.equal(store.getProject(ghost), null, '不得把 ID 字符串当成事项名称落库');
+        assert.equal(store.listProjects({ includeArchived: true }).length, before);
+
+        const ok = await client.callTool({ name: 'save_memory', arguments: { target_type: 'project', project: 'T8 MCP 普通新事项', progress: '普通名称应新建' } });
+        assert.ok(!ok.isError);
+        assert.ok(store.listProjects().some((p) => p.name === 'T8 MCP 普通新事项'));
+      });
       await client.close();
 
       // ---------- 访问密钥 ----------
@@ -5249,6 +5262,341 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const jsonError = makeOrg(store, async () => jsonRes({ error: { message: 'invalid api key' } }));
       await assert.rejects(() => jsonError.callChat([{ role: 'user', content: 'U' }]), /invalid api key/);
       store.close();
+    });
+  }
+
+  // =====================================================================
+  // 2k. T8：项目查重 / workspace 保护与回填 / 手动合并 / MCP 旧 bug
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, buildOrganizePrompt, normalizeProjectName,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const {
+      normWorkspacePath, isGenericWorkspace, workspaceContains, workspacesOverlap,
+    } = require(path.join(ROOT, 'src/main/db'));
+
+    const addConvForT8 = (store, externalId, updatedAt) => store.upsertConversation({
+      source: 'claude-code', externalId, ingestMethod: 'local', createdAt: updatedAt - 1000, updatedAt,
+      messages: [{ role: 'user', content: `问题 ${externalId}` }, { role: 'assistant', content: '回答' }],
+    });
+
+    const addLinkedConv = (store, externalId, workspace, projectId, locked = 0) => {
+      const c = store.upsertConversation({
+        source: 'claude-code', externalId, ingestMethod: 'local', workspace,
+        messages: [{ role: 'user', content: `会话 ${externalId}` }, { role: 'assistant', content: '回答' }],
+      });
+      store.db.prepare('UPDATE conversations SET project_id = ?, project_locked = ? WHERE id = ?').run(projectId, locked, c.id);
+      return c;
+    };
+
+    await t('2k 泛化目录', 'isGenericWorkspace / workspacesOverlap：空值、根、主目录、桌面/下载/文档、临时目录；空串不互相命中', () => {
+      for (const p of ['', null, undefined, '/', 'C:/', 'C:\\', os.homedir(), path.join(os.homedir(), 'Desktop'),
+        path.join(os.homedir(), 'Downloads'), path.join(os.homedir(), 'Documents'), path.join(os.homedir(), '桌面'),
+        path.join(os.homedir(), '下载'), path.join(os.homedir(), '文档'), '/home/me', '/Users/me', 'C:/Users/me',
+        '/home/me/Desktop', '/home/me/下载', '/tmp', os.tmpdir(), 'C:/Users/me/AppData/Local/Temp']) {
+        assert.equal(isGenericWorkspace(p), true, `应判为泛化目录：${p}`);
+      }
+      assert.equal(isGenericWorkspace('/home/me/app'), false);
+      assert.equal(isGenericWorkspace('C:\\Proj\\A'), false);
+      assert.equal(isGenericWorkspace('/w/a'), false);
+      assert.equal(workspacesOverlap('', ''), false, '空串与空串不互相命中');
+      assert.equal(workspacesOverlap('', '/w/a'), false);
+      assert.equal(workspacesOverlap('C:\\Proj\\A\\', 'c:/proj/a'), true, '反斜杠/盘符大小写/尾部斜杠应视为同一目录');
+      assert.equal(workspacesOverlap('/w/a', '/w/a/src'), true, '上下级命中');
+      assert.equal(workspacesOverlap('/w/a', '/w/a-other'), false, '前缀近似不是上下级');
+      assert.equal(workspaceContains('/w/a', '/w/a'), true);
+      assert.equal(normWorkspacePath('C:\\Proj\\A\\'), 'c:/proj/a');
+
+      // matchProjectByWorkspace 必须跳过存量里的泛化 workspace 事项
+      const s = freshStore();
+      const desktopWs = path.join(os.homedir(), 'Desktop');
+      const homeProj = s.saveProject({ name: '存量泛化事项', workspace: desktopWs });
+      assert.equal(s.matchProjectByWorkspace(desktopWs), null, '主目录 Desktop 事项不参与工作区匹配');
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 'generic-ws-conv', ingestMethod: 'local',
+        workspace: path.join(desktopWs, '某个项目'), messages: [{ role: 'user', content: '不应被泛化事项吸走' }],
+      });
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).project_id, null);
+      assert.equal(s.getProject(homeProj.id).workspace, desktopWs, '存量数据原样保留，仅匹配时跳过');
+      s.close();
+    });
+
+    await t('2k 名称查重', '名称归一化精确查重：空白/标点/大小写差异命中；不同专项不命中；已结项不参与；不做前缀匹配', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      const p = s.saveProject({ name: '搭饭小馆 Android 版', workspace: 'C:\\Proj\\A\\' });
+      const same = org._applyProjectMatch({ action: 'new', newProjectName: '搭饭小馆android版。' }, { workspace: 'c:/proj/a' });
+      assert.equal(same, p.id, '归一化后完全相等应按 existing 归入已有事项');
+      assert.equal(s.listProjects().length, 1);
+      assert.equal(normalizeProjectName('搭饭小馆 Android 版'), '搭饭小馆android版');
+
+      const win = s.saveProject({ name: 'Windows C 盘清理' });
+      const other = org._applyProjectMatch({ action: 'new', newProjectName: 'Windows 网络优化' }, {});
+      assert.notEqual(other, win.id, '互不相干的专项任务不得按公共前缀合并');
+      assert.equal(s.listProjects().length, 3);
+
+      const archived = s.saveProject({ name: '已结项事项', archived: true });
+      const recreated = org._applyProjectMatch({ action: 'new', newProjectName: '已结项事项。' }, {});
+      assert.notEqual(recreated, archived.id, '已结项事项不参与查重');
+      assert.equal(s.listProjects().length, 4);
+      assert.equal(s.listProjects({ includeArchived: true }).length, 5);
+
+      // 纯前缀不同名：仍然新建
+      const n1 = org._applyProjectMatch({ action: 'new', newProjectName: 'Claude 桌面端' }, {});
+      const n2 = org._applyProjectMatch({ action: 'new', newProjectName: 'Claude 桌面端主题插件' }, {});
+      assert.notEqual(n1, n2, '只做完全相等查重，不做前缀/相似度匹配');
+      s.close();
+    });
+
+    await t('2k 新建 workspace', 'AI 新建事项：非泛化且未被占用才写 workspace；泛化目录、被占用目录及其上下级都不写入', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      const occupied = s.saveProject({ name: '占用事项', workspace: 'C:\\Proj\\A\\' });
+
+      const a = org._applyProjectMatch({ action: 'new', newProjectName: '新目录事项' }, { workspace: 'D:\\New\\Proj\\' });
+      assert.equal(s.getProject(a).workspace, 'D:\\New\\Proj\\', '无冲突目录应写入');
+      const child = org._applyProjectMatch({ action: 'new', newProjectName: '子目录事项' }, { workspace: 'd:/new/proj/src' });
+      assert.equal(s.getProject(child).workspace, null, '已是活跃事项的下级目录不得写入');
+      const parent = org._applyProjectMatch({ action: 'new', newProjectName: '上级目录事项' }, { workspace: 'C:\\Proj' });
+      assert.equal(s.getProject(parent).workspace, null, '已是活跃事项的上级目录不得写入');
+      const same = org._applyProjectMatch({ action: 'new', newProjectName: '同一目录事项' }, { workspace: 'c:/proj/a' });
+      assert.equal(s.getProject(same).workspace, null, '同一目录（归一化后）不得写入');
+
+      for (const [i, ws] of ['', '/', 'C:/', os.homedir(), path.join(os.homedir(), 'Desktop'), '/tmp'].entries()) {
+        const id = org._applyProjectMatch({ action: 'new', newProjectName: `泛化目录事项 ${i}` }, { workspace: ws });
+        assert.equal(s.getProject(id).workspace, null, `泛化目录不得落库：${ws}`);
+      }
+      assert.equal(s.getProject(occupied.id).workspace, 'C:\\Proj\\A\\');
+      s.close();
+    });
+
+    await t('2k B2b 回填', '存量事项补 workspace：多数目录占比 ≥50% 时回填，不足、泛化或被其他活跃事项占用时不填', () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '多数目录事项' });
+      addLinkedConv(s, 'b2b-a1', '/w/a', p.id);
+      addLinkedConv(s, 'b2b-a2', '/w/a', p.id);
+      addLinkedConv(s, 'b2b-b1', '/w/b', p.id);
+      assert.equal(s.backfillProjectWorkspace(p.id).workspace, '/w/a', '2/3 ≥ 50% 应回填');
+
+      const half = s.saveProject({ name: '正好一半事项' });
+      addLinkedConv(s, 'b2b-half-1', '/w/half', half.id);
+      addLinkedConv(s, 'b2b-half-2', '/w/other', half.id);
+      assert.equal(s.backfillProjectWorkspace(half.id).workspace, '/w/half', '正好 50% 应回填');
+
+      const low = s.saveProject({ name: '不足一半事项' });
+      addLinkedConv(s, 'b2b-low-1', '/w/low', low.id);
+      addLinkedConv(s, 'b2b-low-2', '/w/x', low.id);
+      addLinkedConv(s, 'b2b-low-3', '/w/y', low.id);
+      assert.equal(s.backfillProjectWorkspace(low.id).workspace, null, '不足 50% 不填');
+
+      const generic = s.saveProject({ name: '泛化目录事项' });
+      addLinkedConv(s, 'b2b-g1', '/tmp', generic.id);
+      addLinkedConv(s, 'b2b-g2', os.homedir(), generic.id);
+      assert.equal(s.backfillProjectWorkspace(generic.id).workspace, null, '泛化目录不参与回填');
+
+      const other = s.saveProject({ name: '占用者', workspace: '/w/occupied' });
+      const blocked = s.saveProject({ name: '被占用事项' });
+      addLinkedConv(s, 'b2b-occ-1', '/w/occupied', blocked.id);
+      addLinkedConv(s, 'b2b-occ-2', '/w/occupied', blocked.id);
+      assert.equal(s.backfillProjectWorkspace(blocked.id).workspace, null, '被其他活跃事项占用的目录不得回填');
+      assert.equal(s.getProject(other.id).workspace, '/w/occupied');
+      s.close();
+    });
+
+    await t('2k 合并事项', 'mergeProjects：会话全部迁移且 locked=1；结论归一化去重；progress 取较新；nextStep 拼接；源被删；记忆包结构完整', () => {
+      const s = freshStore();
+      const base = 1_800_000_000_000;
+      const target = s.saveProject({
+        name: '目标事项', state: '待验证', workspace: '/w/target',
+        progress: '目标进展', decisions: ['结论甲。', '共同结论'], rejected: ['否决甲'],
+        nextStep: '目标下一步',
+      });
+      const source = s.saveProject({
+        name: '源事项', state: '卡住', workspace: '/w/source',
+        progress: '源进展', decisions: ['共同结论；', '结论乙。'], rejected: ['否决甲;', '否决乙'],
+        nextStep: '源下一步',
+      });
+      s.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(base - 3000, target.id);
+      s.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(base - 1000, source.id);
+      const c1 = addLinkedConv(s, 'merge-c1', '/tmp/x', source.id, 0);
+      const c2 = addLinkedConv(s, 'merge-c2', '/tmp/y', source.id, 1);
+      const movedBefore = Date.now();
+      const r = s.mergeProjects(source.id, target.id);
+      assert.equal(r.movedConversations, 2);
+      assert.equal(r.mergedDecisions, 3, '目标顺序在前，按 trim+去末尾标号去重后共 3 条');
+      assert.deepEqual(r.project.decisions, ['结论甲。', '共同结论', '结论乙。']);
+      assert.deepEqual(r.project.rejected, ['否决甲', '否决乙']);
+      assert.equal(r.project.progress, '源进展', 'updated_at 较新的源进展胜出');
+      assert.equal(r.project.nextStep, '目标下一步；源下一步');
+      assert.equal(r.project.state, '待验证', '状态保留目标');
+      assert.equal(r.project.workspace, '/w/target', 'workspace 保留目标');
+      assert.equal(r.state, '待验证');
+      assert.ok(r.project.updatedAt >= movedBefore, '目标 updated_at 应刷新');
+      assert.equal(s.getProject(source.id), null, '源事项应被删除');
+      for (const c of [c1, c2]) {
+        const row = s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(c.id);
+        assert.equal(row.project_id, target.id);
+        assert.equal(Number(row.project_locked), 1, '手动合并迁移的会话应锁定');
+      }
+      const pack = s.exportMemoryPack();
+      assert.equal(pack.version, 'mem0-memory-pack-v1');
+      assert.ok(Array.isArray(pack.memories) && Array.isArray(pack.projects));
+      const packed = pack.projects.find((p) => p.id === target.id);
+      assert.ok(packed, '记忆包应包含目标事项');
+      assert.deepEqual(packed.decisions, r.project.decisions);
+      assert.ok(!pack.projects.some((p) => p.id === source.id), '记忆包不应包含已删除的源事项');
+      s.close();
+    });
+
+    await t('2k 合并 workspace', '目标 workspace 为空：未被占用的源 workspace 可用；源为空则按 B2b 从迁移会话回填；被占用不填', () => {
+      const s = freshStore();
+      const t1 = s.saveProject({ name: '目标一' });
+      const s1 = s.saveProject({ name: '源一', workspace: '/w/merge-src' });
+      assert.equal(s.mergeProjects(s1.id, t1.id).project.workspace, '/w/merge-src');
+
+      const t2 = s.saveProject({ name: '目标二' });
+      const s2 = s.saveProject({ name: '源二', workspace: '/tmp' });
+      addLinkedConv(s, 'merge-ws-conv', '/w/from-conv', s2.id);
+      assert.equal(s.mergeProjects(s2.id, t2.id).project.workspace, '/w/from-conv', '源为泛化时按迁移会话 B2b 回填');
+
+      const t3 = s.saveProject({ name: '目标三' });
+      const s3 = s.saveProject({ name: '源三', workspace: '/w/occupied-source' });
+      s.saveProject({ name: '占用者二', workspace: '/w/occupied-source' });
+      assert.equal(s.mergeProjects(s3.id, t3.id).project.workspace, null, '被其他活跃事项占用的源目录不得写入');
+      s.close();
+    });
+
+    await t('2k 合并校验与回滚', '自合并/不存在/已结项报错；事务中途失败整体回滚', () => {
+      const s = freshStore();
+      const a = s.saveProject({ name: 'A 事项', decisions: ['A 结论'], nextStep: 'A 步' });
+      const b = s.saveProject({ name: 'B 事项', decisions: ['B 结论'], nextStep: 'B 步' });
+      const arch = s.saveProject({ name: '已结项', archived: true });
+      assert.throws(() => s.mergeProjects(a.id, a.id), /不能把事项合并到它自己/);
+      assert.throws(() => s.mergeProjects('missing', b.id), /源事项不存在/);
+      assert.throws(() => s.mergeProjects(a.id, 'missing'), /目标事项不存在/);
+      assert.throws(() => s.mergeProjects(arch.id, b.id), /源事项已结项/);
+      assert.throws(() => s.mergeProjects(a.id, arch.id), /目标事项已结项/);
+      assert.throws(() => s.mergeProjects('', ''), /不能为空/);
+
+      const moved = addLinkedConv(s, 'rollback-c', '/tmp/rb', a.id, 0);
+      const before = {
+        a: s.getProject(a.id), b: s.getProject(b.id),
+        conv: s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(moved.id),
+      };
+      const orig = s.db.prepare.bind(s.db);
+      s.db.prepare = (sql) => {
+        if (/^DELETE FROM projects WHERE id = \?$/.test(sql)) throw new Error('mock delete boom');
+        return orig(sql);
+      };
+      try {
+        assert.throws(() => s.mergeProjects(a.id, b.id), /mock delete boom/);
+      } finally {
+        s.db.prepare = orig;
+      }
+      assert.deepEqual(s.getProject(a.id), before.a, '回滚后源事项不变');
+      assert.deepEqual(s.getProject(b.id), before.b, '回滚后目标事项不变');
+      assert.deepEqual(s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(moved.id), before.conv,
+        '回滚后会话归属与锁标记不变');
+      s.close();
+    });
+
+    await t('2k 串行同名新建', '连续整理两条都返回 new 且同名：第二条归入第一条新建的事项，不重复新建', async () => {
+      const s = freshStore();
+      let calls = 0;
+      const fetchImpl = async () => {
+        calls++;
+        const content = JSON.stringify({
+          shortTitle: '同名事项会话', summary: '同一产品的两段对话', decisions: [], nextStep: '',
+          projectMatch: { action: 'new', newProjectName: '搭饭小馆同步引擎' }, pitfallCard: null,
+        });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_100_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      const c1 = addConvForT8(s, 'serial-a', 1_800_000_050_000);
+      const c2 = addConvForT8(s, 'serial-b', 1_800_000_060_000);
+      assert.ok(await org.organizeConversation(c1.id));
+      assert.equal(s.listProjects().length, 1);
+      const firstId = s.listProjects()[0].id;
+      assert.ok(await org.organizeConversation(c2.id));
+      assert.equal(s.listProjects().length, 1, '同名第二条不得重复新建');
+      assert.equal(s.getConversation(c2.id, { limit: 1 }).project_id, firstId);
+      assert.equal(calls, 2);
+      s.close();
+    });
+
+    await t('2k Prompt', 'buildOrganizePrompt：包含事项进展/当前会话目录/新规则关键句；无 workspace 参数不报错', async () => {
+      const prompt = buildOrganizePrompt(
+        [{ id: 'p1', name: '事项一', workspace: '/w/p1', state: '推进中', progress: '当前进展内容' }],
+        '用户：问题\n助手：回答',
+        '/w/current/dir',
+      );
+      for (const key of ['当前进展内容', '当前对话所在目录：/w/current/dir', '同一代码仓库', '同一持续演进产品',
+        '彼此独立的插件', '互不相干的专项任务', '语义最具体', '多轮推进', '日常零散独立问答']) {
+        assert.ok(prompt.includes(key), `prompt 应包含 ${key}`);
+      }
+      const old = buildOrganizePrompt([], '仅对话');
+      assert.ok(old.includes('当前对话所在目录：'), '未传 workspace 时按空串处理');
+
+      // 活跃事项 progress 的回退顺序与截断：progress > nextStep > 第一条 decisions，压成单行约 80 字
+      const s = freshStore();
+      const long = '长'.repeat(120);
+      s.saveProject({ name: '进展事项', progress: `第一行\n${long}` });
+      s.saveProject({ name: '下一步事项', nextStep: '回退下一步' });
+      s.saveProject({ name: '结论事项', decisions: ['回退第一条结论'] });
+      let captured = '';
+      const fetchImpl = async (url, opts) => {
+        captured = JSON.parse(opts.body).messages[1].content;
+        const content = JSON.stringify({ shortTitle: 't', summary: 's', projectMatch: { action: 'none' }, pitfallCard: null });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_200_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      const c = addConvForT8(s, 'prompt-conv', 1_800_000_150_000);
+      assert.ok(await org.organizeConversation(c.id));
+      const line = captured.split('\n').find((x) => x.startsWith('当前活跃推进事项：'));
+      assert.ok(line, 'prompt 应包含活跃事项列表');
+      const listed = JSON.parse(line.slice('当前活跃推进事项：'.length));
+      const byName = Object.fromEntries(listed.map((p) => [p.name, p.progress]));
+      assert.equal(byName['进展事项'], `第一行 ${long}`.slice(0, 80), 'progress 压成单行并截断约 80 字');
+      assert.equal(byName['下一步事项'], '回退下一步', 'progress 为空回退 nextStep');
+      assert.equal(byName['结论事项'], '回退第一条结论', 'nextStep 也为空时回退第一条 decisions');
+      assert.ok(!line.includes('\\n'), 'progress 中不应残留换行');
+      s.close();
+    });
+
+    await t('2k none 不解绑', 'AI 判为 none：已有归属的会话不变、不触发 B2b 回填', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '未回填事项' });
+      const c = addLinkedConv(s, 'none-keep', '/w/should-not-fill', p.id, 0);
+      const fetchImpl = async () => {
+        const content = JSON.stringify({ shortTitle: '无关问答', summary: '日常零散问答', projectMatch: { action: 'none' }, pitfallCard: null });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_300_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      assert.ok(await org.organizeConversation(c.id));
+      assert.equal(s.getConversation(c.id, { limit: 1 }).project_id, p.id, 'action=none 不得解绑已有归属');
+      assert.equal(s.getProject(p.id).workspace, null, 'action=none 不应触发 B2b 回填');
+      s.close();
+    });
+
+    await t('2k 合并前查重读取最新列表', 'prompt 构造后库里新增同名事项：写库前重新读取，按 existing 命中而不是重复新建', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      // 模拟 prompt 构造时列表为空，随后另一个会话抢先新建了同名事项
+      const newId = org._applyProjectMatch({ action: 'new', newProjectName: '最新同名事项' }, {});
+      const again = org._applyProjectMatch({ action: 'new', newProjectName: '最新同名 事项。' }, {});
+      assert.equal(again, newId);
+      assert.equal(s.listProjects().length, 1);
+      s.close();
     });
   }
 

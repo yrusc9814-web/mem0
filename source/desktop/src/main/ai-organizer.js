@@ -9,7 +9,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { MEMORY_GROUPS } = require('./db');
+const { MEMORY_GROUPS, isGenericWorkspace } = require('./db');
 const { sourceRoots } = require('./paths');
 
 /** 4 个内置快速预设（SPEC 3.1） */
@@ -548,6 +548,17 @@ function nonEmptyString(value) {
   return value == null ? '' : String(value).trim();
 }
 
+/**
+ * 事项名称查重归一化：去掉全部空白与常见中英文标点后转小写。
+ * 只用于「完全相等」判断，绝不做前缀/相似度匹配。
+ */
+function normalizeProjectName(name) {
+  return String(name == null ? '' : name).trim()
+    .replace(/[\s\u3000]/g, '')
+    .replace(/[，,。.、；;：:！!？?（）()【】\[\]《》<>「」『』“”"'‘’`—–\-_/\\|·~@#$%^&*+=]/g, '')
+    .toLowerCase();
+}
+
 /** 数组字段：缺省可视为空数组，但给了就必须是字符串数组 */
 function isStringArray(value) {
   return Array.isArray(value) && value.every((x) => typeof x === 'string');
@@ -610,9 +621,11 @@ function isValidOrganizeResult(data) {
 
 /**
  * 构造自动整理的用户 Prompt（纯函数，便于单测）。
- * 明确列出完整 JSON 结构与全部子字段，并保留活跃推进事项列表与对话原文。
+ * 明确列出完整 JSON 结构与全部子字段，并保留活跃推进事项列表、当前会话目录与对话原文。
+ * workspace 为可选参数，旧调用方不传时按空串处理。
  */
-function buildOrganizePrompt(projects, transcript) {
+function buildOrganizePrompt(projects, transcript, workspace) {
+  const cwd = workspace == null ? '' : String(workspace);
   return [
     '你是本地对话整理助手。请只输出一个 JSON 对象，不要输出 Markdown 说明。',
     'JSON 结构（必须严格按此字段名与类型输出）：',
@@ -642,8 +655,14 @@ function buildOrganizePrompt(projects, transcript) {
     '- summary: string（1~2 句话核心摘要）',
     '- decisions: string[]（已拍板结论，无则 []）',
     '- nextStep: string（下一步待办，无则 ""）',
-    '- projectMatch.action 只能是 none / existing / new；action="existing" 时 projectId 必须填下面活跃推进事项列表里的真实 id；日常零散独立问答选 "none"。',
+    '- projectMatch.action 只能是 none / existing / new；action="existing" 时 projectId 必须填下面活跃推进事项列表里的真实 id。',
+    '项目归属规则：',
+    '- 同一代码仓库或同一持续演进产品的缺陷修复、功能模块、阶段里程碑，一律 action="existing" 归入已有事项。',
+    '- 同一宿主平台下彼此独立的插件/独立仓库、同一系统下互不相干的专项任务（如 C 盘清理与网络优化）可以 action="new"。',
+    '- 列表中已存在更具体的专项事项时，优先归入语义最具体的那一项。',
+    '- 只有与所有已有事项都无关、且需要多轮推进的长期工作才 action="new"；日常零散独立问答选 "none"。',
     '- pitfallCard: null 或对象；对话包含明确故障现象/踩坑根因与有效修复结论时输出对象，body 简明写清「根因 → 修复方法」，tags 给 1~3 个短标签；普通对话输出 null。',
+    `当前对话所在目录：${cwd}`,
     `当前活跃推进事项：${JSON.stringify(projects)}`,
     '对话原文（已脱敏）：',
     String(transcript == null ? '' : transcript),
@@ -1882,13 +1901,21 @@ class AiOrganizer {
       if (!messages.length) return null;
       const transcript = prepareTranscriptForLLM(messages.map((m) => ({ role: m.role, content: m.content })));
       if (!transcript.trim()) return null;
-      const projects = this.store.listProjects().map((p) => ({
-        id: p.id,
-        name: p.name,
-        workspace: p.workspace || '',
-        state: p.state,
-      }));
-      const prompt = buildOrganizePrompt(projects, transcript);
+      const projects = this.store.listProjects().map((p) => {
+        // 进展优先；为空回退 nextStep，再空回退第一条 decisions，统一压成单行并截断约 80 字
+        const oneLine = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+        let progress = oneLine(p.progress);
+        if (!progress) progress = oneLine(p.nextStep);
+        if (!progress) progress = oneLine((Array.isArray(p.decisions) ? p.decisions : [])[0]);
+        return {
+          id: p.id,
+          name: p.name,
+          workspace: p.workspace || '',
+          state: p.state,
+          progress: progress.slice(0, 80),
+        };
+      });
+      const prompt = buildOrganizePrompt(projects, transcript, conv.workspace || '');
       const text = await this.callChat([
         { role: 'system', content: '你只返回严格 JSON，不返回任何解释或代码围栏。' },
         { role: 'user', content: prompt },
@@ -1945,7 +1972,7 @@ class AiOrganizer {
 
     // 事项锁：锁定后连事项合并/新建都不做，确保锁定事项字段完全不变。
     let projectId;
-    if (Number(fresh.project_locked) === 0) projectId = this._applyProjectMatch(data.projectMatch);
+    if (Number(fresh.project_locked) === 0) projectId = this._applyProjectMatch(data.projectMatch, fresh);
     if (projectId !== undefined) patch.projectId = projectId;
 
     const pitfall = this._applyPitfallCard(fresh, data.pitfallCard);
@@ -1956,6 +1983,11 @@ class AiOrganizer {
     patch.aiMsgWatermark = Number.isFinite(sent) && sent >= 0 ? Math.min(sent, Number(fresh.message_count) || 0) : (Number(fresh.message_count) || 0);
 
     const row = this.store.applyAiOrganization(fresh.id, patch);
+    // B2b：会话写入归属后再补一次（此时本次会话已算作目标名下，可参与多数目录统计）
+    if (row && projectId !== undefined && row.project_id && typeof this.store.backfillProjectWorkspace === 'function') {
+      const proj = this.store.getProject(row.project_id);
+      if (proj && !proj.workspace) this.store.backfillProjectWorkspace(row.project_id);
+    }
     return row ? {
       id: row.id,
       title: row.title,
@@ -1969,46 +2001,42 @@ class AiOrganizer {
     } : null;
   }
 
-  /** 合并已有事项（必须是真实未归档 id）或新建事项；返回要写入会话的 project_id。 */
-  _applyProjectMatch(pm) {
+  /**
+   * 合并已有事项（必须是真实未归档 id）或新建事项；返回要写入会话的 project_id。
+   * 写库前重新读取最新活跃事项列表，避免使用 prompt 构造时的旧快照。
+   */
+  _applyProjectMatch(pm, conv) {
     if (!pm || typeof pm !== 'object' || Array.isArray(pm)) return undefined;
     const action = nonEmptyString(pm.action).toLowerCase();
+    const active = this.store.listProjects();
     if (action === 'existing') {
       const pid = nonEmptyString(pm.projectId) || nonEmptyString(pm.id);
       if (!pid) return undefined;
-      const existing = this.store.getProject(pid);
-      if (!existing || existing.archived) return undefined;
-      const decisions = dedupeStrings([...(existing.decisions || []), ...normalizeStringList(pm.addedDecisions)]);
-      const rejected = dedupeStrings([...(existing.rejected || []), ...normalizeStringList(pm.addedRejected)]);
-      const state = nonEmptyString(pm.state) || existing.state;
-      const progress = nonEmptyString(pm.progress) || existing.progress;
-      const nextStep = nonEmptyString(pm.nextStep) || existing.nextStep;
-      const changed = JSON.stringify(decisions) !== JSON.stringify(existing.decisions || [])
-        || JSON.stringify(rejected) !== JSON.stringify(existing.rejected || [])
-        || state !== existing.state
-        || progress !== existing.progress
-        || nextStep !== existing.nextStep;
-      if (changed) {
-        this.store.saveProject({
-          id: existing.id,
-          name: existing.name,
-          state,
-          workspace: existing.workspace,
-          progress,
-          decisions,
-          rejected,
-          nextStep,
-          archived: existing.archived,
-        });
-      }
-      return existing.id;
+      const existing = active.find((p) => p.id === pid && !p.archived);
+      if (!existing) return undefined;
+      return this._applyExistingProjectMatch(existing, pm);
     }
     if (action === 'new') {
       const name = (nonEmptyString(pm.newProjectName) || nonEmptyString(pm.name)).slice(0, 120);
       if (!name) return undefined;
+      // 名称归一化后与某个未结项事项完全相等 → 按 existing 处理（不做前缀/相似度匹配）
+      const normalized = normalizeProjectName(name);
+      const duplicate = normalized ? active.find((p) => normalizeProjectName(p.name) === normalized) : null;
+      if (duplicate) return this._applyExistingProjectMatch(duplicate, pm);
+
+      // 新建事项的 workspace：仅当会话目录非泛化、且不与任何活跃事项相等/互为上下级时才写入
+      const convWorkspace = nonEmptyString(conv && conv.workspace);
+      const occupied = typeof this.store.isWorkspaceOccupied === 'function'
+        ? this.store.isWorkspaceOccupied(convWorkspace)
+        : false;
+      let workspace = null;
+      if (convWorkspace && !isGenericWorkspace(convWorkspace) && !occupied) {
+        workspace = convWorkspace;
+      }
       const proj = this.store.saveProject({
         name,
         state: nonEmptyString(pm.state) || '推进中',
+        workspace,
         progress: nonEmptyString(pm.progress),
         decisions: normalizeStringList(pm.addedDecisions),
         rejected: normalizeStringList(pm.addedRejected),
@@ -2017,6 +2045,38 @@ class AiOrganizer {
       return proj ? proj.id : undefined;
     }
     return undefined;
+  }
+
+  /** 把 pm 的增量并入一个已确认的最新事项；workspace 为空时按 B2b 规则回填。 */
+  _applyExistingProjectMatch(existing, pm) {
+    const decisions = dedupeStrings([...(existing.decisions || []), ...normalizeStringList(pm.addedDecisions)]);
+    const rejected = dedupeStrings([...(existing.rejected || []), ...normalizeStringList(pm.addedRejected)]);
+    const state = nonEmptyString(pm.state) || existing.state;
+    const progress = nonEmptyString(pm.progress) || existing.progress;
+    const nextStep = nonEmptyString(pm.nextStep) || existing.nextStep;
+    const changed = JSON.stringify(decisions) !== JSON.stringify(existing.decisions || [])
+      || JSON.stringify(rejected) !== JSON.stringify(existing.rejected || [])
+      || state !== existing.state
+      || progress !== existing.progress
+      || nextStep !== existing.nextStep;
+    if (changed) {
+      this.store.saveProject({
+        id: existing.id,
+        name: existing.name,
+        state,
+        workspace: existing.workspace,
+        progress,
+        decisions,
+        rejected,
+        nextStep,
+        archived: existing.archived,
+      });
+    }
+    // B2b：命中 existing 时若目标 workspace 为空，按名下会话统计回填（占比 ≥50% 且未被占用）
+    if (!existing.workspace && typeof this.store.backfillProjectWorkspace === 'function') {
+      this.store.backfillProjectWorkspace(existing.id);
+    }
+    return existing.id;
   }
 
   /**
@@ -2179,6 +2239,7 @@ module.exports = {
   parseLLMJson,
   parseOrganizerJson,
   deriveShortTitle,
+  normalizeProjectName,
   splitPastedTextToDrafts,
   AiOrganizer,
 };

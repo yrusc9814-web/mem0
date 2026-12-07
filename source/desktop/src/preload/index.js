@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld('mem0', {
   /** 记忆页：推进事项与常驻卡片读写（SPEC 4.4） */
   saveProject: call('saveProject'),
   deleteProject: call('deleteProject'),
+  /** 手动把源推进事项合并到目标事项（会话迁移 + 结论去重，源事项删除） */
+  mergeProjects: call('mergeProjects'),
   saveMemory: call('saveMemory'),
   moveMemory: call('moveMemory'),
   deleteMemory: call('deleteMemory'),

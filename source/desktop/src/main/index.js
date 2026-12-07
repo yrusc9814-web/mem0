@@ -293,6 +293,10 @@ function registerIpc() {
     const project = store.deleteProject(id);
     return { ...(project || {}), project, state: fullState() };
   }));
+  ipcMain.handle('mergeProjects', guard((sourceId, targetId) => {
+    const result = store.mergeProjects(sourceId, targetId);
+    return { ...result, state: fullState() };
+  }));
   ipcMain.handle('saveMemory', guard((card) => {
     const memory = store.saveMemory(card || {});
     return { ...(memory || {}), memory, state: fullState() };

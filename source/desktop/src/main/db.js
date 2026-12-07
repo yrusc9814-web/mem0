@@ -5,6 +5,7 @@
  */
 const { DatabaseSync } = require('node:sqlite');
 const crypto = require('node:crypto');
+const os = require('node:os');
 const path = require('node:path');
 
 const SCHEMA_VERSION = 2;
@@ -1033,6 +1034,8 @@ class Store {
     for (const row of this._workspaceProjects()) {
       const base = normWorkspacePath(row.workspace);
       if (!base) continue;
+      // 泛化目录（主目录/桌面/临时目录等）不参与归属，避免存量脏数据吸走全部会话
+      if (isGenericWorkspace(row.workspace)) continue;
       if (target !== base && !target.startsWith(base === '/' ? '/' : base + '/')) continue;
       if (base.length > bestLen) { best = row; bestLen = base.length; }
     }
@@ -1097,6 +1100,117 @@ class Store {
       this.db.prepare('UPDATE conversations SET project_id = NULL WHERE project_id = ?').run(id);
       this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
       return row;
+    });
+  }
+
+  /**
+   * 目标 workspace 是否已被其它活跃事项占用（相等或互为上下级）。
+   * excludeIds 用于排除源/目标自身；泛化目录与已结项事项不算占用。
+   */
+  isWorkspaceOccupied(workspace, excludeIds = []) {
+    const target = normWorkspacePath(workspace);
+    if (!target) return false;
+    const skip = new Set((Array.isArray(excludeIds) ? excludeIds : [excludeIds]).filter(Boolean).map(String));
+    for (const row of this.listProjects()) {
+      if (skip.has(row.id)) continue;
+      if (isGenericWorkspace(row.workspace)) continue;
+      if (workspacesOverlap(target, row.workspace)) return true;
+    }
+    return false;
+  }
+
+  /** 事务内回填：从名下会话统计最常见的非泛化 workspace（占比 ≥50% 且未被占用） */
+  _backfillProjectWorkspace(projectId, excludeIds = []) {
+    const project = this.getProject(projectId);
+    if (!project || project.archived) return project;
+    if (normWorkspacePath(project.workspace)) return project;
+    const rows = this.db.prepare(`SELECT workspace, COUNT(*) AS n FROM conversations
+      WHERE project_id = ? AND workspace IS NOT NULL AND TRIM(workspace) <> ''
+      GROUP BY workspace`).all(projectId);
+    const groups = new Map();
+    let total = 0;
+    for (const row of rows) {
+      const raw = String(row.workspace == null ? '' : row.workspace).trim();
+      const key = normWorkspacePath(raw);
+      if (!key || isGenericWorkspace(raw)) continue;
+      const n = Number(row.n) || 0;
+      const hit = groups.get(key);
+      if (hit) hit.count += n;
+      else groups.set(key, { count: n, raw });
+      total += n;
+    }
+    if (!total || !groups.size) return project;
+    const best = [...groups.values()].sort((a, b) => (b.count - a.count) || a.raw.localeCompare(b.raw))[0];
+    if (best.count * 2 < total) return project; // 不足 50%
+    if (this.isWorkspaceOccupied(best.raw, [projectId, ...excludeIds])) return project;
+    this.db.prepare('UPDATE projects SET workspace = ?, updated_at = ? WHERE id = ?').run(best.raw, Date.now(), projectId);
+    return this.getProject(projectId);
+  }
+
+  /**
+   * 存量事项补 workspace（B2b）：仅当目标为空时，按名下会话统计回填；不做启动时全量回填。
+   * 返回最新事项行；条件不满足时保持原样。
+   */
+  backfillProjectWorkspace(projectId, { excludeIds = [] } = {}) {
+    return this.tx(() => this._backfillProjectWorkspace(String(projectId == null ? '' : projectId).trim(), excludeIds));
+  }
+
+  /**
+   * 手动合并两个推进事项（单事务）：
+   * - 源事项全部会话迁移到目标并置 project_locked=1；
+   * - decisions/rejected 归一化去重（目标顺序在前）；
+   * - progress 取 updated_at 较新的一方，空则取另一方；
+   * - nextStep 都非空且不同时用「；」拼接（目标在前）；
+   * - state/workspace 保留目标；目标 workspace 为空时尝试源，再走 B2b 回填；
+   * - 删除源事项并刷新目标 updated_at。任一步失败整体回滚。
+   */
+  mergeProjects(sourceId, targetId) {
+    const sid = String(sourceId == null ? '' : sourceId).trim();
+    const tid = String(targetId == null ? '' : targetId).trim();
+    return this.tx(() => {
+      if (!sid || !tid) throw new Error('合并事项失败：源事项和目标事项不能为空。');
+      if (sid === tid) throw new Error('合并事项失败：不能把事项合并到它自己。');
+      const source = this.getProject(sid);
+      if (!source) throw new Error('合并事项失败：源事项不存在或已被删除。');
+      const target = this.getProject(tid);
+      if (!target) throw new Error('合并事项失败：目标事项不存在或已被删除。');
+      if (source.archived) throw new Error('合并事项失败：源事项已结项，不能合并。');
+      if (target.archived) throw new Error('合并事项失败：目标事项已结项，不能合并。');
+
+      const now = Date.now();
+      const movedConversations = Number(this.db.prepare(
+        'UPDATE conversations SET project_id = ?, project_locked = 1 WHERE project_id = ?',
+      ).run(tid, sid).changes || 0);
+
+      const decisions = mergeMergedTextList(target.decisions, source.decisions);
+      const rejected = mergeMergedTextList(target.rejected, source.rejected);
+      const newer = (Number(source.updatedAt) || 0) > (Number(target.updatedAt) || 0) ? source : target;
+      const older = newer === source ? target : source;
+      const progress = String(newer.progress == null ? '' : newer.progress).trim()
+        ? newer.progress
+        : (String(older.progress == null ? '' : older.progress).trim() ? older.progress : '');
+      const nextStep = mergeNextStep(target.nextStep, source.nextStep);
+
+      let workspace = normWorkspacePath(target.workspace) ? target.workspace : null;
+      if (!workspace && normWorkspacePath(source.workspace) && !isGenericWorkspace(source.workspace)
+        && !this.isWorkspaceOccupied(source.workspace, [sid, tid])) {
+        workspace = source.workspace;
+      }
+
+      this.db.prepare(`UPDATE projects SET name = ?, state = ?, workspace = ?, progress = ?, decisions_json = ?,
+        rejected_json = ?, next_step = ?, archived = 0, updated_at = ? WHERE id = ?`)
+        .run(target.name, target.state, workspace, String(progress == null ? '' : progress), JSON.stringify(decisions),
+          JSON.stringify(rejected), nextStep, now, tid);
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(sid);
+      if (!normWorkspacePath(workspace)) this._backfillProjectWorkspace(tid, [sid]);
+
+      const project = this.getProject(tid);
+      return {
+        project,
+        movedConversations,
+        mergedDecisions: decisions.length,
+        state: project ? project.state : target.state,
+      };
     });
   }
 
@@ -1224,6 +1338,83 @@ function normWorkspacePath(p) {
   return s;
 }
 
+/** 通用用户主目录形式：C:/Users/<名>、/Users/<名>、/home/<名>（不要求是当前机器的真实主目录） */
+const GENERIC_HOME_RE = /^(?:[a-z]:\/users\/[^/]+|\/users\/[^/]+|\/home\/[^/]+)$/i;
+const GENERIC_HOME_SUB_RE = /^(?:[a-z]:\/users\/[^/]+|\/users\/[^/]+|\/home\/[^/]+)\/(?:desktop|downloads|documents|桌面|下载|文档)$/i;
+const GENERIC_HOME_SUBDIRS = new Set(['desktop', 'downloads', 'documents', '桌面', '下载', '文档']);
+
+/**
+ * 是否为「泛化目录」：空值、磁盘根、用户主目录本身、主目录下的桌面/下载/文档、系统临时目录。
+ * 这些目录不能用来区分事项，写入事项 workspace 会吸走大量无关会话。
+ * 比较前统一走 normWorkspacePath（反斜杠、尾部斜杠、Windows 盘符大小写）。
+ */
+function isGenericWorkspace(p) {
+  const s = normWorkspacePath(p);
+  if (!s) return true;
+  // 磁盘根：normWorkspacePath('C:/') → 'c:'；POSIX 根保留 '/'
+  if (s === '/' || /^[a-z]:$/.test(s)) return true;
+
+  const home = normWorkspacePath(os.homedir());
+  const lower = s.toLowerCase();
+  if (home && lower === home.toLowerCase()) return true;
+  if (GENERIC_HOME_RE.test(lower)) return true;
+  if (GENERIC_HOME_SUB_RE.test(lower)) return true;
+  if (home && lower.startsWith(`${home.toLowerCase()}/`)) {
+    const sub = lower.slice(home.length + 1);
+    if (GENERIC_HOME_SUBDIRS.has(sub)) return true;
+  }
+
+  const tmp = normWorkspacePath(os.tmpdir());
+  if (tmp && lower === tmp.toLowerCase()) return true;
+  if (lower === '/tmp') return true;
+  // Windows 常见临时目录（...\AppData\Local\Temp）与 Unix /tmp 的尾段
+  if (/(^|\/)temp$/.test(lower)) return true;
+  return false;
+}
+
+/** parent 是否等于 child 或为 child 的上级目录（均已归一化，空值不算命中） */
+function workspaceContains(parent, child) {
+  const a = normWorkspacePath(parent);
+  const b = normWorkspacePath(child);
+  if (!a || !b) return false;
+  return b === a || b.startsWith(a === '/' ? '/' : `${a}/`);
+}
+
+/** 两个 workspace 是否相等或互为上下级（任一方为空返回 false） */
+function workspacesOverlap(a, b) {
+  const x = normWorkspacePath(a);
+  const y = normWorkspacePath(b);
+  if (!x || !y) return false;
+  return workspaceContains(x, y) || workspaceContains(y, x);
+}
+
+/** 合并/去重比较：trim 后去掉末尾句号、分号（中英文） */
+function normalizeMergedText(value) {
+  return String(value == null ? '' : value).trim().replace(/[。；;.]+$/, '').trim();
+}
+
+/** 合并两个字符串数组：按 normalizeMergedText 去重，primary 顺序在前，保留原有文字（仅 trim） */
+function mergeMergedTextList(primary, secondary) {
+  const seen = new Set();
+  const out = [];
+  for (const value of [...normalizeList(primary), ...normalizeList(secondary)]) {
+    const text = String(value).trim();
+    const key = normalizeMergedText(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out;
+}
+
+/** 合并下一步：两者都非空且归一化后不同 → 目标；源（用中文分号分隔），否则取非空方 */
+function mergeNextStep(primary, secondary) {
+  const a = String(primary == null ? '' : primary).trim();
+  const b = String(secondary == null ? '' : secondary).trim();
+  if (a && b && normalizeMergedText(a) !== normalizeMergedText(b)) return `${a}；${b}`;
+  return a || b;
+}
+
 /** 本地时区日期 YYYY-MM-DD */
 function localDay(ms = Date.now()) {
   const d = new Date(ms);
@@ -1310,4 +1501,17 @@ function projectRow(r) {
   };
 }
 
-module.exports = { Store, MEMORY_GROUPS, LOCAL_SOURCES, WEB_SOURCES, ALL_SOURCES, AI_MAX_FAILS, hash, localDay };
+module.exports = {
+  Store,
+  MEMORY_GROUPS,
+  LOCAL_SOURCES,
+  WEB_SOURCES,
+  ALL_SOURCES,
+  AI_MAX_FAILS,
+  hash,
+  localDay,
+  normWorkspacePath,
+  isGenericWorkspace,
+  workspaceContains,
+  workspacesOverlap,
+};
