@@ -568,17 +568,30 @@
 
   function settleBox(p) {
     const picks = [...(p.decisions || []).map((t) => ({ t, on: true, group: PITFALL })), ...(p.rejected || []).map((t) => ({ t: `已否决：${t}`, on: false, group: PITFALL }))];
-    const rows = picks.map((x) => {
+    const boxes = [];
+    const allChecked = () => picks.length > 0 && picks.every((x) => x.on);
+    let toggleBtn = null;
+    // 文案按当前实际状态：全部已勾 →「全不选」，否则 →「全选」
+    const syncToggle = () => { if (toggleBtn) fill(toggleBtn, allChecked() ? '全不选' : '全选'); };
+    const toggleAll = () => {
+      const next = !allChecked();
+      picks.forEach((x, i) => { x.on = next; if (boxes[i]) boxes[i].checked = next; });
+      syncToggle();
+    };
+    toggleBtn = picks.length ? h('button', { class: 'quiet-btn', type: 'button', onclick: toggleAll }, '全选') : null;
+    const rows = picks.map((x, i) => {
       const ck = h('input', { class: 'import-pv-ck', type: 'checkbox', checked: x.on });
+      boxes[i] = ck;
       const sel = h('select', { class: 'inbox-sel' }, ...groups().map((g) => { const o = h('option', { value: g.id }, g.id); if (g.id === x.group) o.selected = true; return o; }));
-      ck.addEventListener('change', () => { x.on = ck.checked; });
+      ck.addEventListener('change', () => { x.on = ck.checked; syncToggle(); });
       sel.addEventListener('change', () => { x.group = sel.value; });
-      return h('div', { class: 'settle-row' }, h('div', { class: 'settle-row-main' }, ck, h('span', { class: 'settle-row-txt', onclick: () => { ck.checked = !ck.checked; x.on = ck.checked; } }, x.t)),
+      return h('div', { class: 'settle-row' }, h('div', { class: 'settle-row-main' }, ck, h('span', { class: 'settle-row-txt', onclick: () => { ck.checked = !ck.checked; x.on = ck.checked; syncToggle(); } }, x.t)),
         h('div', { class: 'settle-row-extra' }, h('span', { class: 'sub' }, '存到'), sel));
     });
+    syncToggle();
     const confirm = () => setArchived(p, true, picks.filter((x) => x.on).map((x) => ({ group: x.group, title: x.t.slice(0, 80), body: `${x.t}\n\n（来自推进事项「${p.name}」结项沉淀）`, originLabel: '结项沉淀' })));
     return h('div', { class: 'archive-settle-box' },
-      h('div', { class: 'settle-hd' }, icon('archive'), '结项前，顺手把结论沉淀成长期卡片？'),
+      h('div', { class: 'settle-hd' }, icon('archive'), '结项前，顺手把结论沉淀成长期卡片？', toggleBtn ? h('div', { class: 'sum-actions' }, toggleBtn) : null),
       picks.length ? h('div', { class: 'settle-list' }, ...rows) : h('div', { class: 'sub' }, '这个事项还没有拍板结论，直接结项即可。'),
       h('div', { class: 'edit-foot' }, btn('btn', '取消', () => { ui.settling = false; renderDetail(); }), btn('btn', '只结项不沉淀', () => setArchived(p, true, [])), btn('btn pri', '确认结项', confirm)));
   }
@@ -601,6 +614,31 @@
     return bar;
   }
 
+  // 合并确认用：结论归一化（trim + 去末尾句号/分号）后统计目标 + 源的去重总数
+  const mergeTextKey = (v) => String(v == null ? '' : v).trim().replace(/[。；;.]+$/, '').trim();
+  function mergedDecisionTotal(target, source) {
+    const seen = new Set();
+    for (const v of [...(target.decisions || []), ...(source.decisions || [])]) {
+      const k = mergeTextKey(v);
+      if (k && !seen.has(k)) seen.add(k);
+    }
+    return seen.size;
+  }
+
+  /** 合并确认前精确统计源事项名下会话数（list 单页上限 500，分页取完） */
+  async function countProjectConversations(projectId) {
+    let total = 0;
+    let offset = 0;
+    for (;;) {
+      const chunk = await mem0.list({ projectId, limit: 500, offset });
+      if (!Array.isArray(chunk) || !chunk.length) break;
+      total += chunk.length;
+      if (chunk.length < 500 || total > 100000) break;
+      offset += chunk.length;
+    }
+    return total;
+  }
+
   function projectView(p) {
     if (!p) return [h('div', { class: 'empty' }, '这个事项已被删除')];
     if (ui.editing === 'project') return [h('div', { class: 'mem-head' }, h('div', { class: 'mem-head-left' }, h('h1', {}, `编辑「${p.name}」`))), projectForm(p, () => { ui.editing = null; renderMemory(); })];
@@ -611,6 +649,24 @@
       const r = await guarded(() => mem0.deleteProject(p.id), '已删除事项');
       if (r) { setState(r.state); selectNav({ type: 'group', id: groups()[0] && groups()[0].id }); }
     };
+    // 「合并到…」：只列其他未结项事项，按更新时间倒序；确认前算好会话数与结论数
+    const mergeTargets = activeProjects().filter((x) => x.id !== p.id);
+    const mergeWrap = h('span', { class: 'chip-wrap' });
+    const runMerge = async (target) => {
+      let count = 0;
+      try { count = await countProjectConversations(p.id); } catch { count = 0; }
+      const merged = mergedDecisionTotal(p, target);
+      let msg = `把「${p.name}」合并到「${target.name}」？将迁移 ${count} 个会话、合并 ${merged} 条结论，原事项会被删除，操作不可撤销。`;
+      const wsKey = (v) => String(v || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (p.workspace && target.workspace && wsKey(p.workspace) !== wsKey(target.workspace)) msg += ' 将保留目标事项的工作区。';
+      if (!window.confirm(msg)) return;
+      const r = await guarded(() => mem0.mergeProjects(p.id, target.id));
+      if (r) { setState(r.state); selectNav({ type: 'project', id: target.id }); toast(`已合并到「${target.name}」`); }
+    };
+    const mergePop = h('div', { class: 'pop menu chip-pop pop-right' },
+      mergeTargets.length ? mergeTargets.map((x) => menuItem(x.name, () => { mergeCtl.close(); runMerge(x); }, 'folder')) : h('div', { class: 'gh' }, '没有其他未结项事项'));
+    const mergeCtl = popover(mergeWrap, mergePop, (node, anchor) => fitMenuToWindow(node, anchor, { width: 320 }));
+    mergeWrap.append(btn('btn sm', '合并到…', () => mergeCtl.toggle(), 'arrowRight'), mergePop);
     const wsBtn = p.workspace ? h('button', { class: 'ws-copy-btn', type: 'button', title: '复制路径' }, icon('copy'), '复制') : null;
     if (wsBtn) wsBtn.addEventListener('click', flashCopied(wsBtn, p.workspace));
     const out = [h('div', { class: 'mem-head tight-mb' },
@@ -618,6 +674,7 @@
       h('div', { class: 'mem-head-acts' },
         btn('btn sm', '编辑', () => { ui.editing = 'project'; renderDetail(); }, 'edit'),
         p.archived ? btn('btn sm', '恢复推进', () => setArchived(p, false)) : btn(`btn sm ${ui.settling ? 'active' : ''}`, '结项', () => { ui.settling = !ui.settling; renderDetail(); }, 'archive'),
+        p.archived ? null : mergeWrap,
         btn('btn sm', '删除', del, 'trash'), copyBtn)),
     h('div', { class: 'proj-meta-line' }, h('span', {}, `更新于 ${fullTime(p.updatedAt)}`),
       p.workspace ? h('span', { class: 'dotsep' }, '·') : null, p.workspace ? h('code', { class: 'proj-ws-code', title: p.workspace }, p.workspace) : null, wsBtn)];

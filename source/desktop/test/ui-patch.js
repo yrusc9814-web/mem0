@@ -2081,6 +2081,141 @@ const W = PANEL_WIDTH + INSET * 2;
     assertNoBadText('推进事项关联会话（0 条）');
   });
 
+  // ---------- T8：结项全选/全不选 + 事项合并到… ----------
+  const openProjectDetail = async (projects, id) => {
+    setFullState({ projects });
+    A.ev(`window.mem0Ext.openMemory({ type: "project", id: ${JSON.stringify(id)} })`);
+    await tick();
+  };
+  const projectHeadBtn = (label) => A.byClass(A.el('mem-track'), 'btn')
+    .find((b) => A.text(b).trim() === label && b.tag === 'button') || null;
+  const openSettle = async (projects) => {
+    await openProjectDetail(projects, 'p1');
+    const settle = projectHeadBtn('结项');
+    assert.ok(settle, '应有「结项」按钮');
+    await settle.click();
+    await tick();
+    const box = A.byClass(A.el('mem-track'), 'archive-settle-box')[0];
+    assert.ok(box, '应渲染结项沉淀弹窗');
+    return box;
+  };
+  const settleToggle = (box) => A.byClass(A.byClass(box, 'settle-hd')[0], 'quiet-btn')[0] || null;
+  const settleChecks = (box) => A.byClass(box, 'import-pv-ck');
+
+  await test('结项弹窗：只有结论时初始按钮为「全不选」，点击后全部取消并变「全选」，再点全部勾选', async () => {
+    const box = await openSettle([projectOf({ decisions: ['结论一', '结论二'], rejected: [] })]);
+    const toggle = settleToggle(box);
+    assert.ok(toggle, '标题行右侧应有全选/全不选按钮');
+    assert.equal(A.text(toggle).trim(), '全不选', '全部已勾 → 全不选');
+    const checks = settleChecks(box);
+    assert.equal(checks.length, 2);
+    assert.ok(checks.every((c) => c.checked), '默认：已拍板结论全部勾选');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全选');
+    assert.ok(checks.every((c) => !c.checked), '点全不选后所有 checkbox 都应取消');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全不选');
+    assert.ok(checks.every((c) => c.checked), '点全选后所有 checkbox 都应勾选');
+    assertNoBadText('结项全选（只有结论）');
+  });
+
+  await test('结项弹窗：有否决项时初始为「全选」；点单条文字或 checkbox 后按钮文案同步', async () => {
+    const box = await openSettle([projectOf({ decisions: ['结论一'], rejected: ['否决方案'] })]);
+    const toggle = settleToggle(box);
+    assert.equal(A.text(toggle).trim(), '全选', '存在未勾选项 → 全选');
+    let checks = settleChecks(box);
+    assert.equal(checks.length, 2);
+    assert.deepEqual(checks.map((c) => !!c.checked), [true, false], '默认：结论勾、已否决不勾');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全不选');
+    assert.ok(checks.every((c) => c.checked));
+
+    const rows = A.byClass(box, 'settle-row');
+    const firstTxt = A.byClass(rows[0], 'settle-row-txt')[0];
+    await firstTxt.click();
+    assert.equal(A.text(toggle).trim(), '全选', '点文字取消单条后应同步为全选');
+    assert.equal(checks[0].checked, false);
+    assert.equal(checks[1].checked, true);
+
+    checks[0].checked = true; // 模拟用户点勾选框
+    await checks[0].dispatch('change');
+    assert.equal(A.text(toggle).trim(), '全不选', '点 checkbox 重新全勾后应同步为全不选');
+    assert.ok(checks.every((c) => c.checked));
+    assertNoBadText('结项全选（有否决）');
+  });
+
+  await test('结项弹窗：没有结论/否决项时不显示全选按钮', async () => {
+    const box = await openSettle([projectOf({ decisions: [], rejected: [] })]);
+    assert.equal(settleToggle(box), null, 'picks 为空时不显示全选按钮');
+    assert.ok(A.text(box).includes('还没有拍板结论'), '仍应显示空态说明');
+    assert.equal(settleChecks(box).length, 0);
+    assertNoBadText('结项全选（空列表）');
+  });
+
+  await test('推进事项「合并到…」：只列其他未结项事项（按更新时间倒序），确认前算好会话数与结论数', async () => {
+    const source = projectOf({ id: 'p1', name: '源事项', workspace: '/w/source', decisions: ['甲'], updatedAt: 1_700_000_000_000 });
+    const target = projectOf({ id: 'p2', name: '目标事项', workspace: '/w/target', decisions: ['乙。', '甲'], updatedAt: 1_700_000_002_000 });
+    const older = projectOf({ id: 'p3', name: '较早事项', updatedAt: 1_700_000_001_000 });
+    const archived = projectOf({ id: 'p4', name: '已结项事项', archived: true, updatedAt: 1_700_000_003_000 });
+    await openProjectDetail([source, target, older, archived], 'p1');
+    const mergeBtn = projectHeadBtn('合并到…');
+    assert.ok(mergeBtn, '未结项事项应有「合并到…」按钮');
+    // 按钮在「删除」前
+    const headLabels = A.byClass(A.el('mem-track'), 'btn').map((b) => A.text(b).trim());
+    assert.ok(headLabels.indexOf('合并到…') < headLabels.indexOf('删除'), '合并到… 应放在删除前');
+    await mergeBtn.click();
+    const menu = A.byClass(A.el('mem-track'), 'chip-pop')[0];
+    assert.ok(menu, '应弹出目标事项菜单');
+    assert.ok(!A.text(menu).includes('已结项事项'), '已结项事项不得出现在合并目标里');
+    assert.ok(!A.text(menu).includes('源事项'), '不得把自身列为合并目标');
+    const labels = A.byClass(menu, 'mi-label').map((n) => A.text(n).trim());
+    assert.deepEqual(labels, ['目标事项', '较早事项'], '其他未结项事项按更新时间倒序');
+
+    let confirmMsg = '';
+    A.ctx.confirm = (msg) => { confirmMsg = msg; return false; };
+    A.calls.mergeProjects = [];
+    A.ctx.mem0.mergeProjects = async (...args) => { A.calls.mergeProjects.push(args); return null; };
+    A.ctx.mem0.list = async () => [
+      { id: 'c1', source: 'claude-code', title: '会话一', updated_at: 1_700_000_000_000 },
+      { id: 'c2', source: 'codex', title: '会话二', updated_at: 1_700_000_001_000 },
+    ];
+    const targetItem = A.byClass(menu, 'mi').find((b) => A.text(b).includes('目标事项'));
+    await targetItem.click();
+    await waitFor(() => confirmMsg);
+    assert.ok(confirmMsg.includes('把「源事项」合并到「目标事项」？'), confirmMsg);
+    assert.ok(confirmMsg.includes('将迁移 2 个会话、合并 2 条结论'), confirmMsg);
+    assert.ok(confirmMsg.includes('原事项会被删除，操作不可撤销'), confirmMsg);
+    assert.ok(confirmMsg.includes('将保留目标事项的工作区'), '两边 workspace 都非空且不同应额外提示');
+    assert.equal(A.calls.mergeProjects.length, 0, '取消确认后不得调用合并 IPC');
+    assertNoBadText('合并确认弹窗');
+  });
+
+  await test('推进事项「合并到…」：确认后调用 IPC、提示已合并并跳转到目标事项', async () => {
+    const source = projectOf({ id: 'p1', name: '源事项', workspace: '/w/source', decisions: ['甲'], updatedAt: 1_700_000_000_000 });
+    const target = projectOf({ id: 'p2', name: '目标事项', workspace: '/w/target', decisions: ['乙', '甲'], updatedAt: 1_700_000_002_000 });
+    await openProjectDetail([source, target], 'p1');
+    A.ctx.confirm = () => true;
+    A.calls.mergeProjects = [];
+    A.ctx.mem0.list = async () => [{ id: 'c1', source: 'claude-code', title: '会话一', updated_at: 1_700_000_000_000 }];
+    A.ctx.mem0.mergeProjects = async (sourceId, targetId) => {
+      A.calls.mergeProjects.push([sourceId, targetId]);
+      return { project: target, movedConversations: 1, mergedDecisions: 2, state: baseState({ projects: [target] }) };
+    };
+    const mergeBtn = projectHeadBtn('合并到…');
+    await mergeBtn.click();
+    const menu = A.byClass(A.el('mem-track'), 'chip-pop')[0];
+    const targetItem = A.byClass(menu, 'mi').find((b) => A.text(b).includes('目标事项'));
+    await targetItem.click();
+    await waitFor(() => A.calls.mergeProjects.length === 1);
+    assert.deepEqual(A.calls.mergeProjects[0], ['p1', 'p2']);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('已合并到「目标事项」')));
+    await tick();
+    const trackText = A.text(A.el('mem-track'));
+    assert.ok(trackText.includes('目标事项'), '成功后应跳转到目标事项');
+    assert.ok(!trackText.includes('源事项'), '源事项已删除，不应再显示');
+    assertNoBadText('合并成功跳转');
+  });
+
   await test('设置页历史旧会话：count=0 与 37 两侧 data-unorganized 一致、文案/禁用符合规则、无裸文本', async () => {
     for (const n of [0, 37]) {
       setFullState({ ai: { ...baseState().ai, unorganizedCount: n } });
@@ -2657,7 +2792,7 @@ const W = PANEL_WIDTH + INSET * 2;
   const preloadSrc = read('src/preload/index.js');
   const ipcMethods = [
     ['state', 'state'], ['list', 'list'], ['search', 'search'], ['read', 'read'],
-    ['updateConvMeta', 'updateConvMeta'], ['saveProject', 'saveProject'], ['deleteProject', 'deleteProject'],
+    ['updateConvMeta', 'updateConvMeta'], ['saveProject', 'saveProject'], ['deleteProject', 'deleteProject'], ['mergeProjects', 'mergeProjects'],
     ['saveMemory', 'saveMemory'], ['moveMemory', 'moveMemory'], ['deleteMemory', 'deleteMemory'],
     ['batchImportMemories', 'batchImportMemories'], ['splitImportText', 'splitImportText'],
     ['saveAiConfig', 'saveAiConfig'], ['testAiConfig', 'testAiConfig'], ['fetchAiModels', 'fetchAiModels'], ['resolveAiModelEfforts', 'resolveAiModelEfforts'], ['organizeOld', 'organizeOld'],
