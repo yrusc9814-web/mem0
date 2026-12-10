@@ -20,6 +20,13 @@
     pasteOpen: false,
     pasteDrafts: null,
     settling: false,
+    cleanupOpen: false,
+    cleanupItems: [],
+    cleanupSelected: new Set(),
+    skippedItems: [],
+    skippedTotal: 0,
+    skippedLoaded: false,
+    skippedLoading: false,
     showSuperseded: new Set(),
     sessOpen: false,
     sumOpen: new Set(),
@@ -1007,6 +1014,109 @@
     renderEffort();
   }
 
+  // ---------- 设置页：不抓取 AI 执行记录 / 清理执行记录 / 已跳过列表 ----------
+  const skipReasonLabel = (reason) => (reason === 'manual_clean' ? '已清理' : '自动跳过');
+
+  async function loadSkippedConversations(offset = 0) {
+    if (!state || !mem0.listSkippedConversations || ui.skippedLoading) return;
+    ui.skippedLoading = true;
+    try {
+      const r = await mem0.listSkippedConversations({ limit: 20, offset });
+      const items = Array.isArray(r) ? r : (r && Array.isArray(r.items) ? r.items : []);
+      const total = r && Number.isFinite(Number(r.total)) ? Number(r.total) : offset + items.length;
+      ui.skippedItems = offset ? [...ui.skippedItems, ...items] : items;
+      ui.skippedTotal = total;
+      ui.skippedLoaded = true;
+    } catch (e) {
+      toast(`加载已跳过记录失败：${(e && e.message) || e}`);
+    } finally {
+      ui.skippedLoading = false;
+    }
+    if (state) renderSettingsAi();
+  }
+
+  async function openCleanupPreview() {
+    if (ui.cleanupOpen) return;
+    const list = await guarded(() => mem0.previewAgentTaskCleanup());
+    if (!list) return;
+    if (!list.length) { toast('没有找到 AI 执行记录'); return; }
+    ui.cleanupItems = list.map((x) => ({ ...x, on: true }));
+    ui.cleanupOpen = true;
+    renderSettingsAi();
+  }
+
+  function cleanupPreviewBox() {
+    const picks = ui.cleanupItems;
+    const boxes = [];
+    let toggleBtn = null;
+    const allChecked = () => picks.length > 0 && picks.every((x) => x.on);
+    const syncToggle = () => { if (toggleBtn) fill(toggleBtn, allChecked() ? '全不选' : '全选'); };
+    const toggleAll = () => {
+      const next = !allChecked();
+      picks.forEach((x, i) => { x.on = next; if (boxes[i]) boxes[i].checked = next; });
+      syncToggle();
+    };
+    toggleBtn = h('button', { class: 'quiet-btn', type: 'button', onclick: toggleAll }, '全选');
+    const rows = picks.map((x, i) => {
+      const ck = h('input', { class: 'import-pv-ck', type: 'checkbox', checked: x.on });
+      boxes[i] = ck;
+      ck.addEventListener('change', () => { x.on = ck.checked; syncToggle(); });
+      return h('div', { class: 'settle-row' },
+        h('div', { class: 'settle-row-main' }, ck,
+          h('div', { class: 'cleanup-row-main' },
+            h('div', { class: 'cleanup-row-title', title: x.title || '(无标题)' }, x.title || '(无标题)'),
+            h('div', { class: 'cleanup-row-sub' }, `${srcName(x.source)} · ${x.firstLine || '（无首句）'}`))),
+        h('div', { class: 'settle-row-extra' }, h('span', { class: 'sub' }, `${fullTime(x.updatedAt)} · ${nf.format(x.messageCount)} 条消息`)));
+    });
+    syncToggle();
+    const confirm = async () => {
+      const ids = picks.filter((x) => x.on).map((x) => x.id);
+      if (!ids.length) { toast('没有选择要清理的记录'); return; }
+      const r = await guarded(() => mem0.cleanupAgentTasks(ids));
+      if (!r) return;
+      ui.cleanupOpen = false;
+      ui.cleanupItems = [];
+      if (!r.deleted) toast('没有找到 AI 执行记录');
+      else toast(`已清理 ${r.deleted} 条，备份已保存`);
+      if (r.state) setState(r.state);
+      ui.skippedLoaded = false;
+      await loadSkippedConversations(0);
+      renderSettingsAi();
+    };
+    return h('div', { class: 'archive-settle-box' },
+      h('div', { class: 'settle-hd' }, icon('archive'), `将删除 ${picks.length} 条`, h('div', { class: 'sum-actions' }, toggleBtn)),
+      h('div', { class: 'settle-list' }, ...rows),
+      h('div', { class: 'edit-foot' },
+        btn('btn', '取消', () => { ui.cleanupOpen = false; ui.cleanupItems = []; renderSettingsAi(); }),
+        btn('btn pri', '确认清理', confirm)));
+  }
+
+  function skippedListBox() {
+    const items = ui.skippedItems;
+    const canMore = ui.skippedLoaded && items.length < ui.skippedTotal;
+    const rows = items.map((x) => h('div', { class: 'grow skipped-row' },
+      h('div', { class: 'grow-main' },
+        h('div', { class: 'nm cleanup-row-title', title: x.title || '(无标题)' }, x.title || '(无标题)'),
+        h('div', { class: 'ds cleanup-ellipsis', title: x.firstLine || '' }, x.firstLine || '（无首句）')),
+      h('div', { class: 'end skipped-end' },
+        h('span', { class: `badge ${x.reason === 'manual_clean' ? 'warn' : ''}` }, skipReasonLabel(x.reason)),
+        h('span', { class: 'sub' }, fullTime(x.skippedAt)))));
+    return h('div', { class: 'group', id: 'skipped-records' },
+      h('div', { class: 'grow' },
+        h('div', { class: 'grow-main' },
+          h('div', { class: 'nm' }, '已跳过的执行记录'),
+          h('div', { class: 'ds' }, '采集时自动跳过或你确认清理的执行记录；恢复后按普通会话重新抓取。'))),
+      ...rows,
+      items.length ? null : h('div', { class: 'grow' }, h('div', { class: 'grow-main' }, h('div', { class: 'ds' }, ui.skippedLoaded ? '没有已跳过的执行记录' : '正在读取…'))),
+      canMore ? h('div', { class: 'grow' }, h('div', { class: 'grow-main' }), h('div', { class: 'end' }, btn('btn sm', '加载更多', () => loadSkippedConversations(items.length), 'down'))) : null);
+  }
+
+  function jumpToCleanup() {
+    show('settings');
+    const b = $('#btn-cleanup-agent-tasks');
+    if (b) { b.scrollIntoView({ block: 'center' }); b.focus({ preventScroll: true }); }
+  }
+
   function renderSettingsAi() {
     const box = $('#settings-ai');
     if (!box || !state) return;
@@ -1168,7 +1278,25 @@
     const old = h('div', { class: 'grow' },
       h('div', { class: 'grow-main' }, h('div', { class: 'nm' }, '历史旧会话'), h('div', { class: 'ds', 'data-unorganized': String(n) }, oldDesc)),
       h('div', { class: 'end' }, oldBtn));
-    fill(box, head, cfgBox, old);
+    const skipSwitchInput = h('input', { type: 'checkbox', checked: state.skipAgentLogs !== false, 'aria-label': '不抓取 AI 执行记录' });
+    skipSwitchInput.addEventListener('change', async () => {
+      const s = await guarded(() => mem0.setSkipAgentLogs(!!skipSwitchInput.checked));
+      if (s) { setState(s); ui.skippedLoaded = false; loadSkippedConversations(0); }
+      else skipSwitchInput.checked = state.skipAgentLogs !== false;
+    });
+    const skipRow = h('div', { class: 'grow', id: 'skip-agent-logs-row' },
+      h('div', { class: 'grow-main' },
+        h('div', { class: 'nm' }, '不抓取 AI 执行记录'),
+        h('div', { class: 'ds' }, 'AI 写任务单、另一个 AI 执行的对话不再备份；极短的寒暄对话照常备份但不做 AI 整理。')),
+      h('div', { class: 'end' }, h('label', { class: 'switch', title: '不抓取 AI 执行记录' }, skipSwitchInput, h('span'))));
+    const cleanupRow = h('div', { class: 'grow' },
+      h('div', { class: 'grow-main' },
+        h('div', { class: 'nm' }, '清理 AI 执行记录'),
+        h('div', { class: 'ds' }, '删除已识别的执行记录，删除前自动导出 JSON 备份；事项、踩坑卡与记忆不受影响。')),
+      h('div', { class: 'end' }, btn('btn danger', '清理 AI 执行记录', () => openCleanupPreview())));
+    cleanupRow.children[1].children[0].id = 'btn-cleanup-agent-tasks';
+    fill(box, head, cfgBox, old, skipRow, cleanupRow, ui.cleanupOpen ? cleanupPreviewBox() : null, skippedListBox());
+    if (!ui.skippedLoaded && !ui.skippedLoading) loadSkippedConversations(0);
     syncEffortsFor(aiDraft.model || preset.model); // 首帧解析档位并按记忆恢复
   }
 
@@ -1200,6 +1328,7 @@
     projectGroups,
     listCount,
     detailParts,
+    jumpToCleanup,
     renderMemory,
     renderAll: renderExtAll,
     openMemory,

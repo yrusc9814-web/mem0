@@ -221,6 +221,7 @@ function fullState() {
     memories: store.listMemories(),
     memoryGroups: memoryGroupMeta(),
     ai: aiOrganizer ? aiOrganizer.getPublicState() : { ...EMPTY_AI_STATE },
+    skipAgentLogs: store.getSkipAgentTasksEnabled(),
     autoLaunch: autoLaunch.get(),
     localSources: ingestor.getStatus(),
     webSources: WEB_SOURCES.map((p) => ({ id: `${p}-web`, platform: p, enabled: store.isSourceEnabled(`${p}-web`) })),
@@ -374,6 +375,31 @@ function registerIpc() {
     const state = fullState();
     push('changed', state);
     return { ...result, state };
+  }));
+  // T9a：不抓取 AI 执行记录开关、清理预览/执行、已跳过列表
+  ipcMain.handle('setSkipAgentLogs', guard((enabled) => {
+    store.setSkipAgentTasksEnabled(!!enabled);
+    const state = fullState();
+    push('changed', state);
+    return state;
+  }));
+  ipcMain.handle('conversationKindCounts', guard((opts) => store.conversationKindCounts(opts || {})));
+  ipcMain.handle('previewAgentTaskCleanup', guard(() => store.previewAgentTaskCleanup()));
+  ipcMain.handle('cleanupAgentTasks', guard(async (ids) => {
+    // 先暂停整理队列并等当前一条结束；finally 里恢复，任何失败都不让队列停住
+    if (aiOrganizer) await aiOrganizer.pause();
+    try {
+      const result = await store.cleanupAgentTasks(ids);
+      const state = fullState();
+      push('changed', state);
+      return { ...result, state };
+    } finally {
+      if (aiOrganizer) aiOrganizer.resume();
+    }
+  }));
+  ipcMain.handle('listSkippedConversations', guard((opts) => {
+    const items = store.listSkippedConversations(opts || {});
+    return { items, total: store.countSkippedConversations() };
   }));
   ipcMain.handle('organizeOld', guard(async (opts) => {
     const result = await aiOrganizer.organizeOldConversations(opts || {});

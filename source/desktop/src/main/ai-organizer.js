@@ -1214,6 +1214,7 @@ class AiOrganizer {
       : AUTO_OLD_PER_TICK;
 
     this.organizing = false;
+    this._paused = false; // 用户清理执行记录期间暂停整理队列
     this.unorganizedCount = 0;
     this.statusText = '未配置';
     this.statusOk = false;
@@ -1837,11 +1838,33 @@ class AiOrganizer {
   }
 
   /**
+   * 暂停整理队列（用户清理执行记录前调用）：先置暂停标记阻止新任务，再等当前一条整理结束。
+   * 与 resume() 成对使用；index.js 在 finally 里恢复。
+   */
+  async pause() {
+    this._paused = true;
+    while (this.organizing) await new Promise((resolve) => setTimeout(resolve, 10));
+    return this;
+  }
+
+  /** 恢复整理队列 */
+  resume() {
+    this._paused = false;
+    return this;
+  }
+
+  /** 当前是否被暂停（队列不再领取新会话） */
+  isPaused() {
+    return !!this._paused;
+  }
+
+  /**
    * 手动触发一次空闲检查（定时器与单测共用）。同一时间只允许一轮检查，
    * 每轮内部串行调用 organizeConversation，因此同一时间只有一个 LLM 请求。
    * 先整理新会话；只有本轮没有新会话待整理、且未遇全局性失败时，才小批量整理旧会话。
    */
   async checkNow() {
+    if (this._paused) return 0;
     if (this._checking) return 0;
     const endCheck = this._beginCheck();
     try {
@@ -1916,7 +1939,7 @@ class AiOrganizer {
    * 解析失败 / 网络失败 / 未启用均不写库；成功后才推进 ai_organized_at 与 ai_msg_watermark。
    */
   async organizeConversation(id) {
-    if (!id || this.organizing || !this._aiUsable()) return null;
+    if (!id || this._paused || this.organizing || !this._aiUsable()) return null;
     this.organizing = true;
     // 每次调用先清空上一次的失败类型；早退（不存在/无消息等）不计数也不影响调用方。
     this._lastFailTransient = false;
@@ -2198,6 +2221,7 @@ class AiOrganizer {
    * 避免手动与自动抢同一批会话；中途 enabled 关闭或遇到全局性失败立即停止。
    */
   async organizeOldConversations({ limit } = {}) {
+    if (this._paused) return { organized: 0, remaining: this._refreshUnorganizedCount() };
     const rawLimit = Number(limit);
     const batch = limit === undefined || limit === null || !Number.isFinite(rawLimit)
       ? DEFAULT_OLD_BATCH

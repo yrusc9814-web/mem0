@@ -36,6 +36,12 @@ contextBridge.exposeInMainWorld('mem0', {
   /** 只读解析单个模型的推理档位（AC4.1 / AC4.2，未命中返回 efforts: null） */
   resolveAiModelEfforts: call('resolveAiModelEfforts'),
   organizeOld: call('organizeOld'),
+  /** T9a：不抓取 AI 执行记录的开关、清理预览/执行、已跳过列表 */
+  setSkipAgentLogs: call('setSkipAgentLogs'),
+  conversationKindCounts: call('conversationKindCounts'),
+  previewAgentTaskCleanup: call('previewAgentTaskCleanup'),
+  cleanupAgentTasks: call('cleanupAgentTasks'),
+  listSkippedConversations: call('listSkippedConversations'),
   /** 跨设备记忆包导出 / 导入（mem0-memory-pack-v1） */
   exportMemoryPack: call('exportMemoryPack'),
   importMemoryPack: call('importMemoryPack'),

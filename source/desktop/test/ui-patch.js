@@ -401,7 +401,7 @@ function runAppRenderer() {
   doc.createDocumentFragment = () => new El('#fragment');
   doc.addEventListener = () => {};
 
-  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [] };
+  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], previewCleanup: 0 };
   let stateImpl = () => new Promise(() => {}); // 默认不 resolve：模块加载时的 renderAll 不跑
   const mem0 = {
     state: () => stateImpl(), list: async () => [], search: async () => [], read: async () => null,
@@ -426,6 +426,12 @@ function runAppRenderer() {
       const id = String(modelId || input.model || '');
       return { ok: !!id, modelId: id, efforts: id ? resolveEfforts({ modelId: id }) : null, error: id ? '' : '模型名称无效' };
     },
+    // T9a：执行记录开关 / 清理桩（测试按需替换返回值）
+    setSkipAgentLogs: async (enabled) => { calls.skipAgentLogs.push(!!enabled); return stateImpl(); },
+    conversationKindCounts: async () => ({ trivial: 0, agentTask: 0 }),
+    previewAgentTaskCleanup: async () => { calls.previewCleanup++; return []; },
+    cleanupAgentTasks: async (ids) => { calls.cleanupAgentTasks.push(ids.slice()); return { deleted: ids.length, backupFile: 'agent-tasks-test.json', state: await stateImpl() }; },
+    listSkippedConversations: async (opts = {}) => { calls.skippedList.push(opts); return { items: [], total: 0 }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
   };
   const storage = new Map();
@@ -2787,6 +2793,162 @@ const W = PANEL_WIDTH + INSET * 2;
   });
 
   // ======================================================================
+  section('10g T9a：执行记录开关 / 清理预览 / 已跳过列表 / 记录页状态条（vm 里真实 app.js + memory.js）');
+  const t9aBox = () => A.el('settings-ai');
+  const t9aAll = (cls) => A.byClass(t9aBox(), cls);
+  const skipRow = () => A.all(t9aBox()).find((n) => n.id === 'skip-agent-logs-row') || null;
+  const cleanupBtn = () => A.all(t9aBox()).find((n) => n.id === 'btn-cleanup-agent-tasks') || null;
+  const renderT9a = async (over = {}) => {
+    setFullState({ skipAgentLogs: true, ...over });
+    A.ev('window.mem0Ext.renderAll()');
+    await tick2();
+  };
+  const toastText = () => A.text(A.byClass(A.ctx.document.body, 'toast')[0] || A.ctx.document.createElement('div'));
+
+  await test('设置页：「不抓取 AI 执行记录」开关 + 说明文案，默认开、可切换', async () => {
+    await renderT9a();
+    const row = skipRow();
+    assert.ok(row, '应渲染 #skip-agent-logs-row');
+    const txt = A.text(row);
+    assert.ok(txt.includes('不抓取 AI 执行记录'), txt);
+    assert.ok(txt.includes('AI 写任务单、另一个 AI 执行的对话不再备份；极短的寒暄对话照常备份但不做 AI 整理。'), txt);
+    const input = row.children[1].children[0].children[0];
+    assert.equal(input.attrs.type, 'checkbox');
+    assert.equal(input.checked, true, '默认开启');
+    input.checked = false;
+    await input.dispatch('change', { target: input });
+    assert.deepEqual(A.calls.skipAgentLogs, [false]);
+    await renderT9a({ skipAgentLogs: false });
+    assert.ok(!skipRow().children[1].children[0].children[0].checked, '关闭状态回显');
+  });
+
+  await test('清理预览：N=0 提示「没有找到 AI 执行记录」；有记录时弹预览、可取消勾选、全选/全不选', async () => {
+    A.calls.previewCleanup = 0;
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return []; };
+    await renderT9a();
+    await cleanupBtn().click();
+    await tick2();
+    assert.equal(A.calls.previewCleanup, 1);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('没有找到 AI 执行记录')));
+    assert.equal(t9aAll('archive-settle-box').length, 0, 'N=0 不弹预览');
+
+    const items = [
+      { id: 'a1', source: 'claude-code', title: '执行记录一（很长的标题用来测试省略号）', firstLine: '首句一'.repeat(30), messageCount: 3, projectId: null, updatedAt: 1_800_000_000_000 },
+      { id: 'a2', source: 'chatgpt-web', title: '执行记录二', firstLine: '首句二', messageCount: 5, projectId: 'p1', updatedAt: 1_800_000_100_000 },
+    ];
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return items; };
+    await cleanupBtn().click();
+    await waitFor(() => t9aAll('archive-settle-box').length === 1);
+    const box = t9aAll('archive-settle-box')[0];
+    assert.ok(box, '应显示预览框');
+    assert.ok(A.text(box).includes('将删除 2 条'));
+    const rows = A.byClass(box, 'settle-row');
+    assert.equal(rows.length, 2);
+    assert.equal(A.byClass(box, 'cleanup-row-title').length, 2, '标题节点带省略号类');
+    const cks = A.byClass(box, 'import-pv-ck');
+    assert.equal(cks.length, 2);
+    assert.equal(cks.every((x) => x.checked), true, '默认全选');
+    const toggle = A.byClass(box, 'quiet-btn')[0];
+    assert.equal(A.text(toggle), '全不选');
+    await toggle.click();
+    assert.equal(cks.every((x) => !x.checked), true, '全不选');
+    assert.equal(A.text(toggle), '全选');
+    cks[1].checked = true;
+    await cks[1].dispatch('change', { target: cks[1] });
+    assert.equal(A.text(toggle), '全选', '只勾一条时按钮仍为全选');
+    await toggle.click();
+    assert.equal(cks.every((x) => x.checked), true, '再点变全选');
+    // 逐条取消勾选第一条，确认只提交剩下的
+    cks[0].checked = false;
+    await cks[0].dispatch('change', { target: cks[0] });
+    const confirm = A.byClass(box, 'edit-foot')[0].children.find((b) => A.text(b) === '确认清理');
+    await confirm.click();
+    await tick2();
+    assert.deepEqual(A.calls.cleanupAgentTasks[A.calls.cleanupAgentTasks.length - 1], ['a2']);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('已清理 1 条，备份已保存')));
+    assert.equal(t9aAll('archive-settle-box').length, 0, '确认后关闭预览');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.cleanup-row-title \{[^}]*text-overflow:\s*ellipsis/);
+    assert.match(css, /\.cleanup-ellipsis \{[^}]*text-overflow:\s*ellipsis/);
+  });
+
+  await test('已跳过列表：只显示自动跳过/已清理，标题/来源/首句/时间/原因齐全，可加载更多', async () => {
+    A.calls.skippedList.length = 0;
+    const first = [
+      { id: 's1', source: 'claude-code', title: '自动跳过的执行记录', firstLine: '首句一', reason: 'auto_ingest', skippedAt: 1_800_000_000_000 },
+    ];
+    const more = [
+      { id: 's2', source: 'chatgpt-web', title: '用户清理的执行记录', firstLine: '首句二', reason: 'manual_clean', skippedAt: 1_800_000_100_000 },
+    ];
+    A.ctx.mem0.listSkippedConversations = async (opts = {}) => {
+      A.calls.skippedList.push(opts);
+      return opts.offset ? { items: more, total: 2 } : { items: first, total: 2 };
+    };
+    await renderT9a();
+    // 前面用例可能已用空列表完成过首帧加载；拨一下开关触发一次重新加载
+    const sw = skipRow().children[1].children[0].children[0];
+    await sw.dispatch('change', { target: sw });
+    await waitFor(() => A.all(t9aBox()).some((n) => n.id === 'skipped-records' && A.byClass(n, 'skipped-row').length === 1));
+    const skippedBox = () => A.all(t9aBox()).find((n) => n.id === 'skipped-records');
+    const box = skippedBox();
+    const text = A.text(box);
+    for (const s of ['已跳过的执行记录', '自动跳过的执行记录', '自动跳过']) assert.ok(text.includes(s), s);
+    const rows = A.byClass(box, 'skipped-row');
+    assert.equal(rows.length, 1);
+    assert.match(A.text(rows[0]), /首句一/);
+    assert.match(A.text(rows[0]), /自动跳过/);
+    const moreBtn = A.all(box).find((b) => b.tag === 'button' && A.text(b) === '加载更多');
+    assert.ok(moreBtn, '总数 > 已加载时应显示加载更多');
+    await moreBtn.click();
+    await waitFor(() => A.byClass(skippedBox(), 'skipped-row').length === 2);
+    assert.deepEqual(A.calls.skippedList.map((o) => o.offset), [0, 1]);
+    const text2 = A.text(skippedBox());
+    for (const s of ['用户清理的执行记录', '已清理']) assert.ok(text2.includes(s), s);
+  });
+
+  await test('记录页状态条：默认隐藏短会话；显示/隐藏切换 aiKind；执行记录「去清理」跳设置', async () => {
+    const listCalls = [];
+    const row = (id, source, title) => ({
+      id, source, title, updated_at: 1_800_000_000_000, created_at: 1_799_000_000_000,
+      message_count: 4, project_id: null, summary: '', decisions_json: '[]', next_step: '',
+      workspace: null, url: null, original_title: null, stripped_blocks: 0, ingest_method: 'local',
+    });
+    A.ctx.mem0.list = async (opts = {}) => { listCalls.push(opts); return [row('c1', 'claude-code', '普通会话')]; };
+    A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 3, agentTask: 2 });
+    setFullState();
+    await A.ctx.renderList();
+    await tick2();
+    let bar = A.byClass(A.el('list'), 'list-status-bar')[0];
+    assert.ok(bar, '应渲染状态条');
+    let txt = A.text(bar);
+    assert.ok(txt.includes('已隐藏 3 条短会话'), txt);
+    assert.ok(txt.includes('2 条执行记录待清理'), txt);
+    assert.equal(listCalls[0].aiKind, 'visible', '默认只取普通会话');
+    const showBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '显示');
+    assert.ok(showBtn);
+    await showBtn.click();
+    await tick2();
+    assert.equal(listCalls[listCalls.length - 1].aiKind, 'with-trivial', '显示短会话时把 trivial 带上（agent_task 仍隐藏）');
+    bar = A.byClass(A.el('list'), 'list-status-bar')[0];
+    assert.ok(A.text(bar).includes('已显示 3 条短会话'), A.text(bar));
+    const hideBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '隐藏');
+    assert.ok(hideBtn);
+    let jumped = 0;
+    A.ctx.window.mem0Ext.jumpToCleanup = () => { jumped++; };
+    const goBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '去清理');
+    assert.ok(goBtn);
+    await goBtn.click();
+    assert.equal(jumped, 1, '去清理应跳到设置页清理按钮');
+    // 0/0 不渲染状态条
+    A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 0, agentTask: 0 });
+    await A.ctx.renderList();
+    await tick2();
+    assert.equal(A.byClass(A.el('list'), 'list-status-bar').length, 0, '计数为 0 不显示状态条');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.list-status-bar \{[^}]*background:\s*var\(--surface\)/);
+    assert.match(css, /\.lsb-btn \{[^}]*color:\s*var\(--accent\)/);
+  });
+
   section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');

@@ -5,9 +5,11 @@
  */
 const { DatabaseSync } = require('node:sqlite');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { classifyConversation, isFollowupSubstantive } = require('./classify');
+const { dataDir } = require('./paths');
 
 const SCHEMA_VERSION = 2;
 /** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
@@ -627,12 +629,161 @@ class Store {
         Number.isFinite(Number(skippedAt)) && Number(skippedAt) > 0 ? Number(skippedAt) : Date.now());
   }
 
+  /** 已跳过列表（设置页）：只列采集自动跳过与用户清理，支持分页 */
+  listSkippedConversations({ limit = 20, offset = 0 } = {}) {
+    const n = Math.max(1, Math.min(Math.trunc(Number(limit) || 20), 200));
+    const off = Math.max(0, Math.trunc(Number(offset) || 0));
+    return this.db.prepare(`SELECT id, source, source_locator, title, first_line, user_turns, msg_count,
+      reason, project_id, backup_file, skipped_at FROM skipped_conversations
+      WHERE reason IN ('auto_ingest', 'manual_clean')
+      ORDER BY skipped_at DESC, id ASC LIMIT ? OFFSET ?`).all(n, off).map(skippedRow);
+  }
+
+  countSkippedConversations() {
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM skipped_conversations
+      WHERE reason IN ('auto_ingest', 'manual_clean')`).get();
+    return Number(row && row.n) || 0;
+  }
+
+  /** 记录页状态条：当前来源范围内的短会话 / 执行记录条数 */
+  conversationKindCounts({ sources } = {}) {
+    const where = [];
+    const args = [];
+    if (sources && sources.length) {
+      where.push(`source IN (${sources.map(() => '?').join(',')})`);
+      args.push(...sources);
+    }
+    const row = this.db.prepare(`SELECT
+      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'trivial' THEN 1 ELSE 0 END) AS trivial,
+      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'agent_task' THEN 1 ELSE 0 END) AS agent_task
+      FROM conversations ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args);
+    return {
+      trivial: Number(row && row.trivial) || 0,
+      agentTask: Number(row && row.agent_task) || 0,
+    };
+  }
+
+  /**
+   * 清理预览（只读）：ai_kind='agent_task' ∪ 全部 chat 重跑分类得到 agent_task 的会话。
+   * 排除任一锁定、排除 skipped_conversations 里已有的 id（含 restored）。
+   * 会话多时每 15ms 让出一次事件循环，避免卡住主线程。
+   */
+  async previewAgentTaskCleanup() {
+    const rows = this.db.prepare(`SELECT c.id, c.source, c.title, c.project_id, c.updated_at, c.message_count, c.stripped_blocks,
+        COALESCE(c.ai_kind, 'chat') AS ai_kind
+      FROM conversations c
+      WHERE c.title_locked = 0 AND c.project_locked = 0 AND c.summary_locked = 0
+        AND NOT EXISTS (SELECT 1 FROM skipped_conversations s WHERE s.id = c.id)
+      ORDER BY c.updated_at DESC, c.id ASC`).all();
+    const firstUser = this.db.prepare(`SELECT content FROM messages
+      WHERE conversation_id = ? AND role = 'user' ORDER BY seq LIMIT 1`);
+    const msgStmt = this.db.prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq');
+    const out = [];
+    let sliceStart = Date.now();
+    const maybeYield = async () => {
+      if (Date.now() - sliceStart < 15) return;
+      await new Promise((r) => setImmediate(r));
+      sliceStart = Date.now();
+    };
+    for (const row of rows) {
+      await maybeYield();
+      let candidate = row.ai_kind === 'agent_task';
+      if (!candidate && row.ai_kind === 'chat') {
+        const messages = msgStmt.all(row.id).map((m) => ({ role: m.role, content: String(m.content == null ? '' : m.content) }));
+        candidate = classifyConversation(messages, {
+          source: row.source,
+          strippedBlocks: Number(row.stripped_blocks) || 0,
+        }).kind === 'agent_task';
+      }
+      if (!candidate) continue;
+      const first = firstUser.get(row.id);
+      out.push({
+        id: row.id,
+        source: row.source,
+        title: row.title || '',
+        firstLine: String(first && first.content || '').trim().slice(0, 120),
+        messageCount: Number(row.message_count) || 0,
+        projectId: row.project_id == null ? null : row.project_id,
+        updatedAt: Number(row.updated_at) || 0,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 用户确认清理执行记录（T9a-5）：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/agent-tasks-<时间戳>.json 并回读校验条数；
+   * 2. 单事务删 messages / conversations（FTS 由触发器同步），写 skipped(reason='manual_clean')；
+   * 3. 任何一步失败整体回滚，不删任何事项、踩坑卡或记忆。
+   * 队列的 pause/resume 由 index.js 编排，本方法只负责数据与备份。
+   */
+  async cleanupAgentTasks(ids) {
+    const wanted = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x == null ? '' : x)).filter(Boolean))];
+    if (!wanted.length) return { deleted: 0, backupFile: '' };
+    const picks = [];
+    for (const id of wanted) {
+      const conv = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+      if (!conv) continue;
+      const messages = this.db.prepare(`SELECT seq, role, content, created_at FROM messages
+        WHERE conversation_id = ? ORDER BY seq`).all(id)
+        .map((m) => ({ seq: m.seq, role: m.role, content: m.content, createdAt: m.created_at }));
+      picks.push({ ...conv, messages });
+    }
+    if (!picks.length) return { deleted: 0, backupFile: '' };
+
+    const dir = path.join(dataDir(), 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupFile = `agent-tasks-${stamp}.json`;
+    const fullPath = path.join(dir, backupFile);
+    const payload = {
+      version: 'mem0-agent-tasks-backup-v1',
+      exportedAt: new Date().toISOString(),
+      conversations: picks,
+    };
+    fs.writeFileSync(fullPath, JSON.stringify(payload, null, 2), 'utf8');
+    // 回读校验：会话条数与消息条数必须与导出前完全一致，否则中止、不删
+    const check = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+    const expectedMsgs = picks.reduce((n, c) => n + c.messages.length, 0);
+    const checkConvs = Array.isArray(check.conversations) ? check.conversations.length : -1;
+    const checkMsgs = Array.isArray(check.conversations)
+      ? check.conversations.reduce((n, c) => n + (Array.isArray(c.messages) ? c.messages.length : 0), 0)
+      : -1;
+    if (checkConvs !== picks.length || checkMsgs !== expectedMsgs) {
+      throw new Error('备份校验失败：会话或消息条数不一致，已中止清理');
+    }
+
+    const now = Date.now();
+    const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
+      user_turns, msg_count, reason, project_id, backup_file, skipped_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'manual_clean', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source = excluded.source, source_locator = excluded.source_locator,
+        title = excluded.title, first_line = excluded.first_line, user_turns = excluded.user_turns,
+        msg_count = excluded.msg_count, reason = 'manual_clean', project_id = excluded.project_id,
+        backup_file = excluded.backup_file, skipped_at = excluded.skipped_at`);
+    const priorLocator = this.db.prepare('SELECT source_locator FROM skipped_conversations WHERE id = ?');
+    this.tx(() => {
+      const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
+      const delConv = this.db.prepare('DELETE FROM conversations WHERE id = ?');
+      for (const c of picks) {
+        const prior = priorLocator.get(c.id);
+        const locator = c.url || (prior && prior.source_locator) || null;
+        delMsgs.run(c.id);
+        delConv.run(c.id);
+        insSkip.run(c.id, c.source, locator, c.title || '',
+          firstUserText(c.messages).slice(0, 120), countUserTurns(c.messages), c.messages.length,
+          c.project_id == null ? null : c.project_id, backupFile, now);
+      }
+    });
+    return { deleted: picks.length, backupFile };
+  }
+
   // ---------- 查询 ----------
   /**
    * 会话列表：支持来源 / 事项 / 时间过滤，返回记录页与详情页需要的全部字段。
    * first_prompt 为首条提问的简短预览（空白折叠后截断），供无 summary 时展示副标题。
    */
-  listConversations({ sources, projectId, limit = 300, offset = 0, since, until } = {}) {
+  listConversations({ sources, projectId, limit = 300, offset = 0, since, until, aiKind } = {}) {
     const where = [];
     const args = [];
     if (sources && sources.length) {
@@ -644,8 +795,12 @@ class Store {
     }
     if (since) { where.push('c.updated_at >= ?'); args.push(since); }
     if (until) { where.push('c.updated_at <= ?'); args.push(until); }
+    // 记录页：默认隐藏短会话与执行记录；show-trivial 时只隐藏执行记录。其它调用方不传则保持全量
+    if (aiKind === 'visible') where.push("COALESCE(c.ai_kind, 'chat') NOT IN ('trivial', 'agent_task')");
+    else if (aiKind === 'with-trivial') where.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
     const sql = `SELECT c.id, c.source, c.title, c.original_title, c.url, c.workspace, c.created_at, c.updated_at,
         c.message_count, c.ingest_method, c.project_id, c.summary, c.decisions_json, c.next_step, c.stripped_blocks,
+        COALESCE(c.ai_kind, 'chat') AS ai_kind,
         (SELECT m.content FROM messages m WHERE m.conversation_id = c.id
           ORDER BY (m.role = 'user') DESC, m.seq LIMIT 1) AS first_prompt
       FROM conversations c ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -841,7 +996,9 @@ class Store {
     if (sources && sources.length) { filters.push(`c.source IN (${sources.map(() => '?').join(',')})`); fargs.push(...sources); }
     if (since) { filters.push('c.updated_at >= ?'); fargs.push(since); }
     if (until) { filters.push('c.updated_at <= ?'); fargs.push(until); }
-    const extra = filters.length ? ' AND ' + filters.join(' AND ') : '';
+    // 执行记录即使还没清理也不出现在记录页搜索结果里；短会话照常可搜
+    filters.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
+    const extra = ' AND ' + filters.join(' AND ');
     let stmt; let params;
     if (terms.every((t) => [...t].length >= 3)) {
       const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
@@ -898,6 +1055,7 @@ class Store {
     if (sources && sources.length) { filters.push(`c.source IN (${sources.map(() => '?').join(',')})`); args.push(...sources); }
     if (since) { filters.push('c.updated_at >= ?'); args.push(since); }
     if (until) { filters.push('c.updated_at <= ?'); args.push(until); }
+    filters.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
     return this.db.prepare(`SELECT c.id, c.source, c.title, c.url, c.updated_at
       FROM conversations c LEFT JOIN projects p ON p.id = c.project_id
       WHERE ${likes}${filters.length ? ' AND ' + filters.join(' AND ') : ''}
@@ -1634,6 +1792,24 @@ function dedupeList(v) {
     out.push(x);
   }
   return out;
+}
+
+/** skipped_conversations 行 → 前端对象（snake_case 转 camelCase） */
+function skippedRow(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    source: r.source || '',
+    sourceLocator: r.source_locator || '',
+    title: r.title || '',
+    firstLine: r.first_line || '',
+    userTurns: Number(r.user_turns) || 0,
+    msgCount: Number(r.msg_count) || 0,
+    reason: r.reason,
+    projectId: r.project_id == null ? null : r.project_id,
+    backupFile: r.backup_file || '',
+    skippedAt: Number(r.skipped_at) || 0,
+  };
 }
 
 /** memories 行 → 对外对象（tags / sourceIds 解析成数组） */

@@ -170,6 +170,8 @@ let lastSync = 0;
 let current = null;
 let query = '';
 let view = 'home';
+// 记录页：默认隐藏 trivial / agent_task；点状态条「显示」后临时把 trivial 放出来（只存本机）
+let recordsShowTrivial = (() => { try { return localStorage.getItem('mem0.showTrivial') === '1'; } catch { return false; } })();
 const selected = new Set(); // 来源筛选：空集合 = 全部来源
 // 记忆页 / 事项 / AI 整理等 0.6.0 新能力由 memory.js 挂到 window.mem0Ext（单测只跑本文件时为空，全部可选）
 const ext = () => window.mem0Ext || null;
@@ -337,6 +339,32 @@ const liRow = (id, source, title, time, onclick, snip) => h('div', { class: `li 
     isWeb(source) ? h('span', { class: 'web-mark', title: '浏览器插件' }, icon('globe', 'globe')) : null,
     h('div', { class: 'tm' }, shortTime(time))),
   snip || null);
+/**
+ * 记录页顶部轻量状态条：短会话隐藏数 / 执行记录待清理数；0 不显示对应部分。
+ * 只用现有字号与颜色变量，不新增配色。
+ */
+function listStatusBar(counts) {
+  const trivial = Math.max(0, Number(counts && counts.trivial) || 0);
+  const agent = Math.max(0, Number(counts && counts.agentTask) || 0);
+  if (!trivial && !agent) return null;
+  const parts = [];
+  if (trivial) {
+    parts.push(h('span', { class: 'lsb-part' },
+      h('span', {}, recordsShowTrivial ? `已显示 ${nf.format(trivial)} 条短会话` : `已隐藏 ${nf.format(trivial)} 条短会话`),
+      h('button', { class: 'lsb-btn', type: 'button', onclick: () => {
+        recordsShowTrivial = !recordsShowTrivial;
+        try { localStorage.setItem('mem0.showTrivial', recordsShowTrivial ? '1' : '0'); } catch { /* 存储不可用时只影响本次 */ }
+        renderList();
+      } }, recordsShowTrivial ? '隐藏' : '显示')));
+  }
+  if (agent) {
+    parts.push(h('span', { class: 'lsb-part' },
+      h('span', {}, `${nf.format(agent)} 条执行记录待清理`),
+      h('button', { class: 'lsb-btn', type: 'button', onclick: () => { const x = ext(); if (x && x.jumpToCleanup) x.jumpToCleanup(); } }, '去清理')));
+  }
+  return h('div', { class: 'list-status-bar' }, ...parts);
+}
+
 async function renderList() {
   const seq = ++listSeq;
   const sources = selected.size ? [...selected] : undefined;
@@ -353,8 +381,10 @@ async function renderList() {
         r.hits[0] ? h('div', { class: 'snip' }, highlight(r.hits[0].snippet, terms)) : null));
     }
   } else {
-    const rows = await mem0.list({ sources, limit: 300 });
+    const rows = await mem0.list({ sources, limit: 300, aiKind: recordsShowTrivial ? 'with-trivial' : 'visible' });
+    const counts = mem0.conversationKindCounts ? await mem0.conversationKindCounts({ sources }) : { trivial: 0, agentTask: 0 };
     if (seq !== listSeq) return;
+    out.push(listStatusBar(counts));
     if (!rows.length) out.push(h('div', { class: 'empty' }, '还没有备份的对话'));
     const x = ext();
     const rowOf = (r) => liRow(r.id, r.source, r.title, r.updated_at, () => openConversation(r.id, []), x ? x.liSub(r) : null);

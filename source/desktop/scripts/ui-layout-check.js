@@ -277,6 +277,7 @@ function mockInstall(opts) {
         url: /-web$/.test(source) ? `${LONG_URL}&conversation=${i}` : null,
         updated_at: now - (i - 1) * HOUR - (i % 5) * 60_000,
         message_count: 6 + (i % 25),
+        ai_kind: i % 11 === 0 ? 'trivial' : i % 13 === 0 ? 'agent_task' : 'chat',
         original_title: i === 1 ? '原始首句：帮我看看这个下拉菜单为什么所有事项名称都竖着挤成一团，完全没法读。' : '',
         stripped_blocks: i % 6 === 0 ? 37 : 0,
         ingest_method: /-web$/.test(source) ? 'browser-extension' : 'local',
@@ -382,6 +383,7 @@ function mockInstall(opts) {
           model: 'deepseek-chat', reasoningEffort: '', hasKey: true, keyHint: 'sk-…9f2a', unorganizedCount: 87, organizing: false,
         },
       autoLaunch: { supported: true, enabled: true },
+      skipAgentLogs: true,
     };
   }
   function emit(ch) { (subs[ch] || []).forEach((fn) => { try { fn(buildState()); } catch { /* ignore */ } }); }
@@ -409,6 +411,8 @@ function mockInstall(opts) {
       let rows = buildConversations();
       if (o.sources && o.sources.length) rows = rows.filter((r) => o.sources.includes(r.source));
       if (o.projectId) rows = rows.filter((r) => r.project_id === o.projectId);
+      if (o.aiKind === 'visible') rows = rows.filter((r) => r.ai_kind !== 'trivial' && r.ai_kind !== 'agent_task');
+      else if (o.aiKind === 'with-trivial') rows = rows.filter((r) => r.ai_kind !== 'agent_task');
       return rows.slice(0, o.limit || 300);
     },
     search: async (q) => {
@@ -467,6 +471,30 @@ function mockInstall(opts) {
       return { ok: true, modelId, efforts: hit ? hit.efforts : null, error: '' };
     },
     organizeOld: async () => ({ organized: 5, remaining: 82, state: buildState() }),
+    // T9a：执行记录开关 / 清理预览 / 已跳过列表（假数据只用于排版检查）
+    setSkipAgentLogs: async () => buildState(),
+    conversationKindCounts: async (o = {}) => {
+      let rows = buildConversations();
+      if (o.sources && o.sources.length) rows = rows.filter((r) => o.sources.includes(r.source));
+      return {
+        trivial: rows.filter((r) => r.ai_kind === 'trivial').length,
+        agentTask: rows.filter((r) => r.ai_kind === 'agent_task').length,
+      };
+    },
+    previewAgentTaskCleanup: async () => buildConversations().filter((r) => r.ai_kind === 'agent_task').map((r) => ({
+      id: r.id, source: r.source, title: r.title, firstLine: '这是一段很长的执行记录首句，用来检查清理预览里的省略号排版是否正常，不应撑破弹窗宽度。'.repeat(2),
+      messageCount: r.message_count, projectId: r.project_id || null, updatedAt: r.updated_at,
+    })),
+    cleanupAgentTasks: async (ids) => ({ deleted: (ids || []).length, backupFile: 'agent-tasks-demo.json', state: buildState() }),
+    listSkippedConversations: async (opts = {}) => {
+      const items = [
+        { id: 'sk1', source: 'claude-code', title: '这是一个很长的自动跳过执行记录标题，用于检查省略号排版', firstLine: '首句很长很长，用于检查列表里的单行省略与布局是否被撑破。'.repeat(2), userTurns: 3, msgCount: 8, reason: 'auto_ingest', projectId: null, backupFile: '', skippedAt: now - HOUR },
+        { id: 'sk2', source: 'chatgpt-web', title: '已清理的执行记录', firstLine: '另一段首句', userTurns: 2, msgCount: 4, reason: 'manual_clean', projectId: 'p1', backupFile: 'agent-tasks-demo.json', skippedAt: now - 2 * HOUR },
+      ];
+      const off = Number(opts.offset) || 0;
+      return { items: items.slice(off, off + (opts.limit || 20)), total: items.length };
+    },
+    restoreSkippedConversation: async () => ({ restored: 'rescan', state: buildState() }),
     exportMemoryPack: async () => ({ ok: true, canceled: true }),
     importMemoryPack: async () => ({ ok: true, canceled: true, state: buildState() }),
     remove: async () => false,
@@ -816,6 +844,9 @@ async function runMain(page, ctx) {
     await page.locator('#list .li').first().click();
     await page.waitForSelector('#scroller .detail-head h1');
   });
+  await record('records-status-bar', async () => {
+    await page.waitForSelector('.list-status-bar');
+  });
   await record('record-project-menu', async () => {
     await page.locator('#scroller .meta-chip').first().click();
     await page.waitForSelector('.chip-pop', { state: 'visible' });
@@ -933,6 +964,16 @@ async function runMain(page, ctx) {
     await page.click('#btn-settings');
     await page.waitForSelector('#settings-ai .ai-cfg-box');
     await page.waitForTimeout(200);
+  });
+  await record('settings-agent-cleanup', async () => {
+    await page.locator('#btn-cleanup-agent-tasks').scrollIntoViewIfNeeded();
+    await page.locator('#btn-cleanup-agent-tasks').click();
+    await page.waitForSelector('.archive-settle-box');
+  });
+  await record('settings-skipped-list', async () => {
+    await page.locator('#skipped-records').scrollIntoViewIfNeeded();
+    await page.waitForSelector('#skipped-records .skipped-row');
+    await page.waitForTimeout(100);
   });
   await record('settings-model-list', async () => {
     await page.click('.ai-fetch-btn');

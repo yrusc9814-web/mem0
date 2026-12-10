@@ -6226,6 +6226,248 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2p. T9a-5 清理旧执行记录：预览 / 备份 / 事务 / 已跳过记录
+  // =====================================================================
+  {
+    const { AiOrganizer } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const T9A5 = 1_800_001_000_000;
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const chatMsgs = (extra = '') => [
+      { role: 'user', content: `我们讨论一下项目的排期、依赖关系、风险和验收标准，然后再安排人力。${extra}` },
+      { role: 'assistant', content: '好的，先拆解里程碑再排人力。' },
+    ];
+    const mkAgent = (s, ext, extra = {}) => {
+      const c = s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(c.id);
+      return c.id;
+    };
+    const mkAgentByClassify = (s, ext, extra = {}) => {
+      const c = s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs() });
+      s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: [{ role: 'user', content: S1 }, { role: 'assistant', content: '执行中' }] });
+      return c.id;
+    };
+
+    await t('2p 预览', '候选 = ai_kind=agent_task ∪ chat 重跑分类；排除 trivial 与任一锁定；预览不改数据', async () => {
+      const s = freshStore();
+      const a = mkAgent(s, 'pv-agent', { workspace: '/w/pv' });
+      s.db.prepare('UPDATE conversations SET project_id = (SELECT id FROM projects LIMIT 1) WHERE id = ?').run(a);
+      const b = mkAgentByClassify(s, 'pv-classified');
+      const locked = mkAgent(s, 'pv-locked');
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(locked);
+      const triv = s.upsertConversation({ source: 'codex', externalId: 'pv-trivial', ingestMethod: 'local', messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }] });
+      const before = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages').get().n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      const list = await s.previewAgentTaskCleanup();
+      assert.deepEqual(list.map((x) => x.id).sort(), [a, b].sort());
+      assert.ok(!list.some((x) => x.id === locked), '锁定会话不在预览');
+      assert.ok(!list.some((x) => x.id === triv.id), 'trivial 不在预览');
+      const after = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages').get().n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      assert.deepEqual(after, before, '预览不改数据');
+      const item = list.find((x) => x.id === a);
+      assert.equal(item.source, 'claude-code');
+      assert.equal(item.firstLine, chatMsgs()[0].content.slice(0, 120));
+      assert.ok(item.messageCount >= 2);
+      assert.ok(item.updatedAt > 0);
+      assert.equal(item.projectId, null, '未挂事项时 projectId 为 null');
+      s.close();
+    });
+
+    await t('2p 清理', '备份含完整消息且条数一致；删除后写 manual_clean（project_id/backup_file）', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '清理事项' });
+      const id = mkAgent(s, 'cl-agent', { workspace: '/w/cl', url: 'https://example.com/c/1' });
+      s.db.prepare('UPDATE conversations SET project_id = ? WHERE id = ?').run(p.id, id);
+      // 加一条唯一正文，用于清理后的 FTS 断言
+      s.db.prepare('INSERT INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?,?,?,?,?,?)')
+        .run(hash(id, 'unique'), id, 99, 'user', '清理后不应搜到的唯一词 zzqqxxt9a', T9A5);
+      s.db.prepare('UPDATE conversations SET message_count = (SELECT COUNT(*) FROM messages WHERE conversation_id = ?) WHERE id = ?').run(id, id);
+      const expectedMsgs = s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n;
+      const backupExpected = dataDir();
+      const r = await s.cleanupAgentTasks([id]);
+      assert.equal(r.deleted, 1);
+      assert.match(r.backupFile, /^agent-tasks-[\w:.-]+\.json$/i);
+      const full = path.join(backupExpected, 'backups', r.backupFile);
+      assert.ok(fs.existsSync(full), `备份文件应存在：${full}`);
+      const pack = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const saved = pack.conversations.find((c) => c.id === id);
+      assert.ok(saved, '备份含该会话行');
+      assert.equal(saved.messages.length, expectedMsgs, '备份含全部消息');
+      assert.deepEqual(saved.messages.map((m) => m.seq), [...Array(expectedMsgs)].map((_, i) => i).slice(0, 2).concat([99]), '消息按 seq 有序');
+      assert.equal(s.getConversation(id, { limit: 200 }), null, '会话已删除');
+      assert.equal(s.search('zzqqxxt9a').length, 0, 'messages_fts 搜不到被删内容');
+      const sk = s.getSkippedConversation(id);
+      assert.equal(sk.reason, 'manual_clean');
+      assert.equal(sk.project_id, p.id);
+      assert.equal(sk.backup_file, r.backupFile);
+      assert.equal(sk.source_locator, 'https://example.com/c/1', '网页来源填 URL');
+      assert.equal(sk.msg_count, expectedMsgs);
+      assert.equal(sk.user_turns, 2, '清理时统计用户轮数');
+      // 事项 / 记忆不受影响
+      assert.ok(s.getProject(p.id));
+      s.close();
+    });
+
+    await t('2p 清理', '只删 conversations/messages，不删事项、踩坑卡、记忆', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '保留事项', progress: '进行中' });
+      const card = s.saveMemory({ group: '踩坑与经验库', title: '保留卡片', body: '内容', tags: ['SQLite'] });
+      const id = mkAgent(s, 'cl-keep', { workspace: '/w/keep' });
+      s.db.prepare('UPDATE conversations SET project_id = ? WHERE id = ?').run(p.id, id);
+      await s.cleanupAgentTasks([id]);
+      assert.ok(s.getProject(p.id), '事项必须保留');
+      assert.equal(s.getProject(p.id).progress, '进行中');
+      assert.equal(s.listMemories({ group: '踩坑与经验库' }).length, 1, '踩坑卡必须保留');
+      assert.equal(s.getMemory(card.id).title, '保留卡片');
+      s.close();
+    });
+
+    await t('2p 清理', '事务中途失败整体回滚：会话/消息/跳过记录都不变', async () => {
+      const s = freshStore();
+      const id = mkAgent(s, 'cl-rollback');
+      const before = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      const orig = s.db.prepare.bind(s.db);
+      s.db.prepare = (sql) => {
+        const st = orig(sql);
+        if (String(sql).includes('INSERT INTO skipped_conversations')) {
+          st.run = () => { throw new Error('inject failure'); };
+        }
+        return st;
+      };
+      await assert.rejects(() => s.cleanupAgentTasks([id]), /inject failure/);
+      s.db.prepare = orig;
+      assert.ok(s.getConversation(id, { limit: 10 }), 'rollback 恢复成清理前的状态（会话仍存在）');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, before.conv);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n, before.msg);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, before.skipped);
+      s.close();
+    });
+
+    await t('2p 清理', '备份条数校验不通过时中止、不删除（注入坏备份）', async () => {
+      const s = freshStore();
+      const id = mkAgent(s, 'cl-badbackup');
+      const origWrite = fs.writeFileSync;
+      fs.writeFileSync = (file, data, enc) => {
+        if (String(file).includes('agent-tasks-')) {
+          const obj = JSON.parse(String(data));
+          obj.conversations[0].messages = obj.conversations[0].messages.slice(0, 1);
+          return origWrite(file, JSON.stringify(obj), enc);
+        }
+        return origWrite(file, data, enc);
+      };
+      try {
+        await assert.rejects(() => s.cleanupAgentTasks([id]), /备份校验失败/);
+      } finally {
+        fs.writeFileSync = origWrite;
+      }
+      assert.ok(s.getConversation(id, { limit: 10 }), '校验失败不删除');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, 0);
+      s.close();
+    });
+
+    await t('2p 队列', 'AiOrganizer.pause 阻止新请求、等待在途一条结束；resume 后恢复队列', async () => {
+      const s = freshStore();
+      const c = s.upsertConversation({
+        source: 'claude-code', externalId: 'pause-conv', ingestMethod: 'local', updatedAt: T9A5 - 3_600_000,
+        messages: chatMsgs(),
+      });
+      let release = null;
+      let calls = 0;
+      const gate = new Promise((r) => { release = r; });
+      const fetchImpl = async () => {
+        calls++;
+        await gate;
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: 'S', projectMatch: { action: 'none' }, pitfallCard: null }) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => T9A5, idleMs: 100, checkIntervalMs: 10 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'm', apiKey: 'test-key-1234567890' });
+      const p = org.organizeConversation(c.id);
+      const pauseP = org.pause();
+      let paused = false;
+      pauseP.then(() => { paused = true; });
+      await sleep(20);
+      assert.equal(paused, false, 'pause 必须等当前一条整理结束');
+      assert.equal(org.isPaused(), true, '暂停标记已立即生效');
+      release();
+      await p;
+      await pauseP;
+      assert.equal(paused, true);
+      const n = calls;
+      await org.checkNow();
+      assert.equal(calls, n, '暂停期间 checkNow 不再发请求');
+      org.resume();
+      assert.equal(org.isPaused(), false);
+      const c2 = s.upsertConversation({
+        source: 'claude-code', externalId: 'pause-conv-2', ingestMethod: 'local', updatedAt: T9A5 - 1_800_000,
+        messages: chatMsgs(),
+      });
+      await org.organizeConversation(c2.id);
+      assert.equal(calls > n, true, 'resume 后恢复领任务');
+      s.close();
+    });
+
+    await t('2p 队列', 'index.js：清理 IPC 在 try/finally 里 pause/resume，异常也恢复队列', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      const block = /ipcMain\.handle\('cleanupAgentTasks'[\s\S]*?\n  \}\);/.exec(src);
+      assert.ok(block, '应注册 cleanupAgentTasks IPC');
+      assert.match(block[0], /aiOrganizer\.pause\(\)/);
+      assert.match(block[0], /try \{[\s\S]*?store\.cleanupAgentTasks\(/);
+      assert.match(block[0], /finally \{[\s\S]*?aiOrganizer\.resume\(\)/);
+      assert.match(block[0], /state = fullState\(\)/, '清理后推送最新状态');
+    });
+
+    await t('2p 已跳过列表', '只列 auto_ingest / manual_clean，按时间倒序，含分页与总数', async () => {
+      const s = freshStore();
+      s._writeSkippedRow({ id: 'sk-a', source: 'claude-code', reason: 'auto_ingest', title: '自动跳过', firstLine: '首句A', userTurns: 1, msgCount: 2, skippedAt: 1000 });
+      s._writeSkippedRow({ id: 'sk-b', source: 'chatgpt-web', reason: 'manual_clean', title: '已清理', firstLine: '首句B', userTurns: 2, msgCount: 4, skippedAt: 2000 });
+      s._writeSkippedRow({ id: 'sk-c', source: 'codex', reason: 'restored', title: '已恢复', firstLine: '首句C', userTurns: 1, msgCount: 2, skippedAt: 3000 });
+      assert.equal(s.countSkippedConversations(), 2);
+      const page = s.listSkippedConversations({ limit: 1, offset: 0 });
+      assert.equal(page.length, 1);
+      assert.equal(page[0].id, 'sk-b', '按 skipped_at 倒序');
+      const page2 = s.listSkippedConversations({ limit: 1, offset: 1 });
+      assert.equal(page2[0].id, 'sk-a');
+      assert.ok(![...page, ...page2].some((x) => x.id === 'sk-c'), 'restored 不列出');
+      assert.equal(page[0].reason, 'manual_clean');
+      assert.ok(page[0].sourceLocator !== undefined && page[0].firstLine && page[0].skippedAt);
+      s.close();
+    });
+
+    await t('2p 计数', 'conversationKindCounts 按来源统计 trivial / agent_task', () => {
+      const s = freshStore();
+      const a = s.upsertConversation({ source: 'claude-code', externalId: 'cnt-a', ingestMethod: 'local', messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'trivial' WHERE id = ?").run(a.id);
+      const b = s.upsertConversation({ source: 'codex', externalId: 'cnt-b', ingestMethod: 'local', messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(b.id);
+      s.upsertConversation({ source: 'codex', externalId: 'cnt-c', ingestMethod: 'local', messages: chatMsgs() });
+      assert.deepEqual(s.conversationKindCounts({}), { trivial: 1, agentTask: 1 });
+      assert.deepEqual(s.conversationKindCounts({ sources: ['codex'] }), { trivial: 0, agentTask: 1 });
+      s.close();
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {
