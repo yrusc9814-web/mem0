@@ -401,6 +401,14 @@ function registerIpc() {
     const items = store.listSkippedConversations(opts || {});
     return { items, total: store.countSkippedConversations() };
   }));
+  ipcMain.handle('restoreSkippedConversation', guard(async (id) => {
+    const result = store.restoreSkipped(id);
+    // 本机来源：游标已被删除，立刻对该来源触发一次重新扫描，让原文件被重读入库
+    if (result.restored === 'rescan' && ingestor) await ingestor.scanOnce();
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
   ipcMain.handle('organizeOld', guard(async (opts) => {
     const result = await aiOrganizer.organizeOldConversations(opts || {});
     const state = fullState();

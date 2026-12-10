@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('mem0', {
   previewAgentTaskCleanup: call('previewAgentTaskCleanup'),
   cleanupAgentTasks: call('cleanupAgentTasks'),
   listSkippedConversations: call('listSkippedConversations'),
+  /** 恢复单条被跳过的执行记录（备份直接写回 / 删游标重扫 / 网页提示） */
+  restoreSkippedConversation: call('restoreSkippedConversation'),
   /** 跨设备记忆包导出 / 导入（mem0-memory-pack-v1） */
   exportMemoryPack: call('exportMemoryPack'),
   importMemoryPack: call('importMemoryPack'),

@@ -1091,6 +1091,18 @@
         btn('btn pri', '确认清理', confirm)));
   }
 
+  async function restoreSkipped(x) {
+    const r = await guarded(() => mem0.restoreSkippedConversation(x.id));
+    if (!r) return;
+    if (r.state) setState(r.state);
+    if (r.restored === 'web') toast('需要在网页上重新打开这段对话');
+    else if (r.restored === 'backup') toast('已从备份恢复');
+    else toast('已恢复，正在重新扫描');
+    ui.skippedLoaded = false;
+    await loadSkippedConversations(0);
+    renderSettingsAi();
+  }
+
   function skippedListBox() {
     const items = ui.skippedItems;
     const canMore = ui.skippedLoaded && items.length < ui.skippedTotal;
@@ -1100,7 +1112,8 @@
         h('div', { class: 'ds cleanup-ellipsis', title: x.firstLine || '' }, x.firstLine || '（无首句）')),
       h('div', { class: 'end skipped-end' },
         h('span', { class: `badge ${x.reason === 'manual_clean' ? 'warn' : ''}` }, skipReasonLabel(x.reason)),
-        h('span', { class: 'sub' }, fullTime(x.skippedAt)))));
+        h('span', { class: 'sub' }, fullTime(x.skippedAt)),
+        btn('btn sm', '恢复抓取', () => restoreSkipped(x), 'refresh'))));
     return h('div', { class: 'group', id: 'skipped-records' },
       h('div', { class: 'grow' },
         h('div', { class: 'grow-main' },

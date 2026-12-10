@@ -6468,6 +6468,128 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2q. T9a-6 恢复抓取：备份写回 / 删游标重扫 / 网页提示 / 预览排除
+  // =====================================================================
+  {
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const agentMsgs = () => [{ role: 'user', content: S1 }, { role: 'assistant', content: '收到，开始执行。' }];
+
+    await t('2q 恢复', 'manual_clean 从备份写回完整会话，ai_kind 只取 trivial/chat，file_cursors 不删', async () => {
+      const s = freshStore();
+      const id = s.upsertConversation({
+        source: 'claude-code', externalId: 'restore-manual', ingestMethod: 'local', sourceLocator: '/x/restore-manual.jsonl',
+        messages: [
+          { role: 'user', content: '普通会话讨论项目排期与验收标准，先拆里程碑再排人力，最后确认交付时间。' },
+          { role: 'assistant', content: '好的，先列依赖。' },
+        ],
+      }).id;
+      // 同一会话随后变成执行记录，再清理；游标是清理前的原文件游标
+      s.upsertConversation({ source: 'claude-code', externalId: 'restore-manual', ingestMethod: 'local', sourceLocator: '/x/restore-manual.jsonl', messages: agentMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(id);
+      s.setCursor('/x/restore-manual.jsonl', 'claude-code', 123, 456);
+      const beforeMsgs = s.getConversation(id, { limit: 100 }).messages.map((m) => `${m.seq}:${m.role}:${m.content}`);
+      const r = await s.cleanupAgentTasks([id]);
+      s.db.prepare('INSERT OR REPLACE INTO deleted_conversations(id, msg_count, deleted_at) VALUES (?, ?, ?)').run(id, 2, 1);
+      assert.equal(s.getSkippedConversation(id).reason, 'manual_clean');
+      const back = s.restoreSkipped(id);
+      assert.equal(back.restored, 'backup');
+      assert.equal(s.getSkippedConversation(id).reason, 'restored', 'skipped 行保留并改 restored');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM deleted_conversations WHERE id = ?').get(id).n, 0, '墓碑被删除');
+      const conv = s.getConversation(id, { limit: 200 });
+      assert.ok(conv, '从备份写回会话');
+      assert.equal(conv.ai_kind, 'chat', '执行类会话恢复后按 chat 处理');
+      assert.deepEqual(conv.messages.map((m) => `${m.seq}:${m.role}:${m.content}`), beforeMsgs, '全部消息原样写回');
+      assert.ok(s.getCursor('/x/restore-manual.jsonl'), 'manual_clean 从备份恢复不删 file_cursors');
+      assert.equal((await s.previewAgentTaskCleanup()).some((x) => x.id === id), false, '恢复后预览不再列出');
+      s.close();
+    });
+
+    await t('2q 恢复', 'auto_ingest 恢复：删 source_locator 对应游标并返回 rescan；之后 upsert 正常入库', () => {
+      const s = freshStore();
+      const ext = { source: 'zcode', externalId: 'restore-auto', ingestMethod: 'local', sourceLocator: '/z/db.sqlite' };
+      const first = s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.equal(first.skipped, 'agent_task');
+      s.setCursor('/z/db.sqlite', 'zcode', 999, 888);
+      s.db.prepare('INSERT OR REPLACE INTO deleted_conversations(id, msg_count, deleted_at) VALUES (?, ?, ?)').run(first.id, 2, 1);
+      const r = s.restoreSkipped(first.id);
+      assert.equal(r.restored, 'rescan');
+      assert.equal(r.source, 'zcode');
+      assert.equal(s.getCursor('/z/db.sqlite'), null, '游标被删除，下一轮会重读原文件');
+      assert.equal(s.getSkippedConversation(first.id).reason, 'restored');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM deleted_conversations WHERE id = ?').get(first.id).n, 0);
+      const again = s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.notEqual(again.skipped, 'agent_task');
+      assert.equal(s.getConversation(again.id, { limit: 10 }).ai_kind, 'chat');
+      s.close();
+    });
+
+    await t('2q 恢复', '网页来源返回 web（不改游标）；无备份的 manual_clean 走删游标重扫', () => {
+      const s = freshStore();
+      s._writeSkippedRow({ id: 'web-1', source: 'chatgpt-web', sourceLocator: 'https://chatgpt.com/c/1', reason: 'auto_ingest', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const web = s.restoreSkipped('web-1');
+      assert.equal(web.restored, 'web');
+      assert.equal(s.getSkippedConversation('web-1').reason, 'restored');
+
+      // manual_clean 但备份文件不存在 → 退回 rescan 并删游标
+      s._writeSkippedRow({ id: 'mc-2', source: 'codex', sourceLocator: '/file/mc2.jsonl', reason: 'manual_clean', backupFile: 'not-exists-123.json', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      s.setCursor('/file/mc2.jsonl', 'codex', 1, 1);
+      const r = s.restoreSkipped('mc-2');
+      assert.equal(r.restored, 'rescan');
+      assert.equal(s.getCursor('/file/mc2.jsonl'), null);
+      s.close();
+    });
+
+    await t('2q 记录页', 'listConversations 按 aiKind 过滤；搜索包含 trivial、永远不含 agent_task', () => {
+      const s = freshStore();
+      const triv = s.upsertConversation({
+        source: 'codex', externalId: 'rec-triv', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '排序词' }, { role: 'assistant', content: '好的' }],
+      });
+      assert.equal(s.getConversation(triv.id, { limit: 1 }).ai_kind, 'trivial');
+      const agent = s.upsertConversation({
+        source: 'codex', externalId: 'rec-agent', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '排序词执行记录讨论' }, { role: 'assistant', content: '收到' }],
+      });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(agent.id);
+      const chat = s.upsertConversation({
+        source: 'codex', externalId: 'rec-chat', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '这是普通会话，讨论排序词和项目排期，内容足够长不会被判成极短寒暄。' }, { role: 'assistant', content: '好的' }],
+      });
+      assert.equal(s.getConversation(chat.id, { limit: 1 }).ai_kind, 'chat');
+      assert.deepEqual(s.listConversations({ aiKind: 'visible' }).map((x) => x.id), [chat.id]);
+      assert.deepEqual(s.listConversations({ aiKind: 'with-trivial' }).map((x) => x.id).sort(), [triv.id, chat.id].sort());
+      assert.equal(s.listConversations({}).length, 3, '不传 aiKind 保持全量（兼容其它调用方）');
+      const hits = s.search('排序词').map((x) => x.conversationId).sort();
+      assert.deepEqual(hits, [chat.id, triv.id].sort(), '短会话可搜，执行记录不出现');
+      // 标题/摘要元数据命中也排除执行记录
+      s.db.prepare("UPDATE conversations SET title = '排序词执行记录标题' WHERE id = ?").run(agent.id);
+      const meta = s.search('排序词').map((x) => x.conversationId);
+      assert.ok(!meta.includes(agent.id), '元数据命中也不含 agent_task');
+      s.close();
+    });
+
+    await t('2q 恢复', 'index.js：rescan 后立即触发一次采集扫描，web / backup 不强扫', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      const block = /ipcMain\.handle\('restoreSkippedConversation'[\s\S]*?\n  \}\);/.exec(src);
+      assert.ok(block, '应有 restoreSkippedConversation IPC');
+      assert.match(block[0], /store\.restoreSkipped\(id\)/);
+      assert.match(block[0], /restored === 'rescan'[\s\S]*?ingestor\.scanOnce\(\)/);
+      assert.match(block[0], /state = fullState\(\)/);
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {

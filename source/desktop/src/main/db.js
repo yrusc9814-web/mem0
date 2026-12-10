@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyConversation, isFollowupSubstantive } = require('./classify');
+const { classifyConversation, isFollowupSubstantive, isWebSource } = require('./classify');
 const { dataDir } = require('./paths');
 
 const SCHEMA_VERSION = 2;
@@ -776,6 +776,84 @@ class Store {
       }
     });
     return { deleted: picks.length, backupFile };
+  }
+
+  /**
+   * 恢复抓取（T9a-6）：skipped 行不删，reason 改为 'restored'，同时清墓碑。
+   * - manual_clean 且备份文件还能找到该会话：从备份直接写回 conversations / messages，不删 file_cursors；
+   * - 网页来源：只改状态，前端提示在网页上重新打开这段对话；
+   * - 本机来源：删除 source_locator 对应的 file_cursors 行，由 index.js 随后触发一次扫描。
+   */
+  restoreSkipped(id) {
+    const sid = String(id == null ? '' : id).trim();
+    return this.tx(() => {
+      if (!sid) return { restored: 'none' };
+      const row = this.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(sid);
+      if (!row) return { restored: 'none' };
+      if (row.reason === 'restored') return { restored: 'none' };
+      this.db.prepare("UPDATE skipped_conversations SET reason = 'restored', skipped_at = ? WHERE id = ?").run(Date.now(), sid);
+      this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?').run(sid);
+      if (row.reason === 'manual_clean' && row.backup_file) {
+        if (this._restoreConversationFromBackup(row)) {
+          return { restored: 'backup', source: row.source || '' };
+        }
+      }
+      if (isWebSource(row.source)) return { restored: 'web', source: row.source || '' };
+      if (row.source_locator && String(row.source_locator).trim()) {
+        this.db.prepare('DELETE FROM file_cursors WHERE path = ?').run(String(row.source_locator));
+        return { restored: 'rescan', source: row.source || '', cursorDeleted: true };
+      }
+      return { restored: 'rescan', source: row.source || '', cursorDeleted: false };
+    });
+  }
+
+  /**
+   * 从 <数据目录>/backups/<backup_file> 里找到该会话并写回（必须在调用方事务内）。
+   * 只按会话 id 精确匹配；会话已存在、备份缺失或解析失败返回 false（由调用方退回扫描路径）。
+   */
+  _restoreConversationFromBackup(row) {
+    const name = path.basename(String(row.backup_file));
+    if (!name || name !== String(row.backup_file)) return false;
+    const file = path.join(dataDir(), 'backups', name);
+    let pack = null;
+    try { pack = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
+    if (!pack || !Array.isArray(pack.conversations)) return false;
+    const conv = pack.conversations.find((c) => c && String(c.id) === String(row.id));
+    if (!conv) return false;
+    if (this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(row.id)) return true;
+    const messages = (Array.isArray(conv.messages) ? conv.messages : [])
+      .filter((m) => m && typeof m.content === 'string')
+      .map((m, i) => ({
+        seq: Number.isFinite(Number(m.seq)) ? Number(m.seq) : i,
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content,
+        createdAt: Number.isFinite(Number(m.createdAt)) ? Number(m.createdAt) : null,
+      }))
+      .sort((a, b) => a.seq - b.seq);
+    // 恢复后永远按普通会话处理：ai_kind 只取 trivial / chat（agent_task 视为 chat）
+    const kind = classifyConversation(messages, {
+      source: conv.source || row.source || '',
+      strippedBlocks: Number(conv.stripped_blocks) || 0,
+    }).kind;
+    const aiKind = kind === 'trivial' ? 'trivial' : 'chat';
+    const cols = this.db.prepare('PRAGMA table_info(conversations)').all()
+      .map((c) => c.name)
+      .filter((c) => c !== 'ai_kind');
+    const values = cols.map((c) => (conv[c] === undefined ? null : conv[c]));
+    this.db.prepare(`INSERT INTO conversations(${cols.join(', ')}, ai_kind)
+      VALUES (${cols.map(() => '?').join(', ')}, ?)`).run(...values, aiKind);
+    const insMsg = this.db.prepare(`INSERT INTO messages(id, conversation_id, seq, role, content, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)`);
+    for (const m of messages) {
+      insMsg.run(hash(String(row.id), String(m.seq)), row.id, m.seq, m.role, m.content, m.createdAt);
+    }
+    this.db.prepare(`UPDATE conversations SET message_count = ?, ai_kind = ?, ai_fail_count = 0 WHERE id = ?`)
+      .run(messages.length, aiKind, row.id);
+    if (aiKind === 'trivial') {
+      this.db.prepare('UPDATE conversations SET ai_msg_watermark = ?, ai_organized_at = ? WHERE id = ?')
+        .run(messages.length, Date.now(), row.id);
+    }
+    return true;
   }
 
   // ---------- 查询 ----------

@@ -401,7 +401,7 @@ function runAppRenderer() {
   doc.createDocumentFragment = () => new El('#fragment');
   doc.addEventListener = () => {};
 
-  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], previewCleanup: 0 };
+  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], restoreSkipped: [], previewCleanup: 0 };
   let stateImpl = () => new Promise(() => {}); // 默认不 resolve：模块加载时的 renderAll 不跑
   const mem0 = {
     state: () => stateImpl(), list: async () => [], search: async () => [], read: async () => null,
@@ -426,12 +426,13 @@ function runAppRenderer() {
       const id = String(modelId || input.model || '');
       return { ok: !!id, modelId: id, efforts: id ? resolveEfforts({ modelId: id }) : null, error: id ? '' : '模型名称无效' };
     },
-    // T9a：执行记录开关 / 清理桩（测试按需替换返回值）
+    // T9a：执行记录开关 / 清理 / 已跳过列表桩（测试按需替换返回值）
     setSkipAgentLogs: async (enabled) => { calls.skipAgentLogs.push(!!enabled); return stateImpl(); },
     conversationKindCounts: async () => ({ trivial: 0, agentTask: 0 }),
     previewAgentTaskCleanup: async () => { calls.previewCleanup++; return []; },
     cleanupAgentTasks: async (ids) => { calls.cleanupAgentTasks.push(ids.slice()); return { deleted: ids.length, backupFile: 'agent-tasks-test.json', state: await stateImpl() }; },
     listSkippedConversations: async (opts = {}) => { calls.skippedList.push(opts); return { items: [], total: 0 }; },
+    restoreSkippedConversation: async (id) => { calls.restoreSkipped.push(id); return { restored: 'rescan', state: await stateImpl() }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
   };
   const storage = new Map();
@@ -2904,6 +2905,25 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.deepEqual(A.calls.skippedList.map((o) => o.offset), [0, 1]);
     const text2 = A.text(skippedBox());
     for (const s of ['用户清理的执行记录', '已清理']) assert.ok(text2.includes(s), s);
+  });
+
+  await test('已跳过列表：恢复抓取调用 IPC；网页来源提示需要在网页重新打开', async () => {
+    A.calls.restoreSkipped.length = 0;
+    A.ctx.mem0.listSkippedConversations = async () => ({
+      items: [{ id: 's-web', source: 'chatgpt-web', title: '网页执行记录', firstLine: '首句', reason: 'auto_ingest', skippedAt: 1_800_000_000_000 }],
+      total: 1,
+    });
+    A.ctx.mem0.restoreSkippedConversation = async (id) => { A.calls.restoreSkipped.push(id); return { restored: 'web', state: baseState() }; };
+    await renderT9a();
+    const sw = skipRow().children[1].children[0].children[0];
+    await sw.dispatch('change', { target: sw });
+    await waitFor(() => A.all(t9aBox()).some((n) => n.id === 'skipped-records' && A.byClass(n, 'skipped-row').length === 1));
+    const skipped = A.all(t9aBox()).find((n) => n.id === 'skipped-records');
+    const btn = A.all(skipped).find((b) => b.tag === 'button' && A.text(b) === '恢复抓取');
+    assert.ok(btn, '每条 skipped 应有恢复抓取按钮');
+    await btn.click();
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('需要在网页上重新打开这段对话')));
+    assert.deepEqual(A.calls.restoreSkipped, ['s-web']);
   });
 
   await test('记录页状态条：默认隐藏短会话；显示/隐藏切换 aiKind；执行记录「去清理」跳设置', async () => {
