@@ -148,7 +148,9 @@ class LocalIngestor extends EventEmitter {
               const save = (conv) => {
                 sawConv = true;
                 const bad = !!(conv && conv.complete === false);
-                const r = this.store.upsertConversation(conv);
+                // T9a：把采集时用的文件路径原样带给会话，供 skipped / 恢复抓取删游标使用
+                const incoming = conv && typeof conv === 'object' ? { ...conv, sourceLocator: file } : conv;
+                const r = this.store.upsertConversation(incoming);
                 if (bad) {
                   incomplete = { line: conv.badLine };
                   this._rememberIncomplete(id, file, conv.badLine);

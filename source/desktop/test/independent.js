@@ -2511,6 +2511,53 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'memories', 'memories_fts')").get().n, 3);
     });
 
+    await t('2d T9a 迁移', '老库补 conversations.ai_kind 默认 chat，并建 skipped_conversations 表', () => {
+      assert.equal(store.db.prepare("SELECT ai_kind FROM conversations WHERE id = 'conv-old'").get().ai_kind, 'chat');
+      const cols = store.db.prepare('PRAGMA table_info(skipped_conversations)').all().map((c) => c.name);
+      assert.deepEqual(cols, [
+        'id', 'source', 'source_locator', 'title', 'first_line', 'user_turns', 'msg_count',
+        'reason', 'project_id', 'backup_file', 'skipped_at',
+      ]);
+      assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table' AND name = 'skipped_conversations'").get().n, 1);
+      // 老库不做启动时重判：已有会话全部保持 chat
+      assert.equal(store.db.prepare("SELECT COUNT(*) n FROM conversations WHERE ai_kind <> 'chat'").get().n, 0);
+    });
+
+    await t('2d T9a 设置', '「不抓取 AI 执行记录」默认开，关闭/开启可落 kv 并跨实例恢复', () => {
+      const s = freshStore();
+      assert.equal(s.getSkipAgentTasksEnabled(), true, 'kv 无记录时默认开启');
+      assert.equal(s.setSkipAgentTasksEnabled(false), false);
+      assert.equal(s.getSkipAgentTasksEnabled(), false);
+      assert.equal(s.getKv('skip_agent_tasks'), '0');
+      s.close();
+      const s2 = Store.open(path.dirname(s.file));
+      assert.equal(s2.getSkipAgentTasksEnabled(), false, '关闭状态跨实例保留');
+      assert.equal(s2.setSkipAgentTasksEnabled(true), true);
+      assert.equal(s2.getKv('skip_agent_tasks'), '1');
+      s2.close();
+    });
+
+    await t('2d T9a 迁移', '已升到 v2 但没有 ai_kind 的旧库：重新打开幂等补列补表，数据无损', () => {
+      const dir = path.join(T, 'db-t9a-v2-old');
+      fs.mkdirSync(dir);
+      const s = Store.open(dir);
+      s.upsertConversation({
+        source: 'codex', externalId: 'legacy-ai-kind', ingestMethod: 'local', title: '旧 v2 会话',
+        messages: [{ role: 'user', content: '旧 v2 正文' }, { role: 'assistant', content: '回答' }],
+      });
+      s.close();
+      const raw = new DatabaseSync(path.join(dir, 'mem0.db'));
+      raw.exec('DROP TABLE skipped_conversations');
+      raw.exec('ALTER TABLE conversations DROP COLUMN ai_kind');
+      raw.exec('PRAGMA user_version = 2');
+      raw.close();
+      const s2 = Store.open(dir);
+      assert.equal(s2.db.prepare('SELECT ai_kind FROM conversations WHERE external_id = ?').get('legacy-ai-kind').ai_kind, 'chat');
+      assert.equal(s2.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name = 'skipped_conversations'").get().n, 1);
+      assert.equal(s2.getConversation(s2.db.prepare('SELECT id FROM conversations LIMIT 1').get().id, { limit: 10 }).messages.length, 2);
+      s2.close();
+    });
+
     await t('2d v2 迁移', '重复打开幂等：不重复加列、不丢数据、版本仍为 2', () => {
       store.close();
       store = Store.open(v1dir);
@@ -2518,7 +2565,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store = Store.open(v1dir);
       assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
-      assert.equal(cols.length, 23, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at 补列，实际 ${cols.length}`);
+      assert.equal(cols.length, 24, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at / ai_kind 补列，实际 ${cols.length}`);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(cols.filter((c) => c === 'project_id').length, 1);
       assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 2);
@@ -2537,7 +2584,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ps = Store.open(pdir);
       const cols = ps.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'summary').length, 1);
-      assert.equal(cols.length, 23);
+      assert.equal(cols.length, 24);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(ps.db.prepare('PRAGMA user_version').get().user_version, 2);
       ps.close();
@@ -5746,6 +5793,39 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(isFollowupSubstantive('请把这段代码的边界条件、异常路径和并发行为都解释一遍'), true);
       assert.equal(isFollowupSubstantive('`继续`'), false, '去掉反引号包裹内容后为空，按短附和');
       assert.equal(isFollowupSubstantive('`继续` 这段代码）'), false, '剩余不足 25 字且无问号/追问词，按短附和');
+    });
+  }
+
+  // =====================================================================
+  // 2m. T9a-2 数据结构：sourceLocator 与采集游标路径一致
+  // =====================================================================
+  {
+    await t('2m T9a-2 定位', '本机采集把 setCursor 用的 file 原样作为 sourceLocator', async () => {
+      const store = freshStore();
+      const file = path.join(roots['claude-code'], '-t9a-locator', 'conv.jsonl');
+      write(file, [
+        j({ type: 'user', sessionId: 't9a-locator', cwd: '/home/me/proj', timestamp: ts(1), message: { role: 'user', content: '定位路径测试' } }),
+        j({ type: 'assistant', sessionId: 't9a-locator', timestamp: ts(2), message: { role: 'assistant', content: '收到' } }),
+      ].join('\n') + '\n');
+      const ing = new LocalIngestor(store, roots);
+      const orig = store.upsertConversation.bind(store);
+      let captured;
+      store.upsertConversation = (conv) => {
+        if (conv && conv.externalId === 't9a-locator') captured = conv.sourceLocator;
+        return orig(conv);
+      };
+      await ing.scanOnce();
+      assert.equal(captured, file, 'sourceLocator 必须与 setCursor 的 file 完全一致');
+      assert.ok(store.getCursor(file), 'setCursor 已写同一个路径');
+      store.close();
+    });
+
+    await t('2m T9a-2 定位', 'bridge.js 把网页 URL 作为 sourceLocator（取不到时留空）', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/bridge.js'), 'utf8');
+      assert.match(src, /sourceLocator:\s*sourceUrl/);
+      assert.match(src, /const sourceUrl = typeof c\.url === 'string' && \/\^https:\\\/\\\/\/\.test\(c\.url\)/);
+      const ingestSrc = fs.readFileSync(path.join(ROOT, 'src/main/ingest.js'), 'utf8');
+      assert.match(ingestSrc, /sourceLocator:\s*file/);
     });
   }
 

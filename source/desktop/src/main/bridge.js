@@ -102,11 +102,14 @@ function startBridge(store, { port = DEFAULT_PORT, version = '0.1.0', onSaved, o
               count: list.length, maxLength,
             });
           }
+          const sourceUrl = typeof c.url === 'string' && /^https:\/\//.test(c.url) ? c.url : undefined;
           const r = store.upsertConversation({
             source,
             externalId: String(c.externalId || '').slice(0, 300),
             title: typeof c.title === 'string' ? c.title : undefined,
-            url: typeof c.url === 'string' && /^https:\/\//.test(c.url) ? c.url : undefined,
+            url: sourceUrl,
+            // T9a：网页会话的恢复定位就是原 URL
+            sourceLocator: sourceUrl,
             authoritative: !!c.authoritative,
             align: true,
             ingestMethod: 'browser-extension',

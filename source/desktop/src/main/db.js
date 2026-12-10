@@ -7,8 +7,11 @@ const { DatabaseSync } = require('node:sqlite');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
+const { classifyConversation } = require('./classify');
 
 const SCHEMA_VERSION = 2;
+/** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
+const SKIP_AGENT_TASKS_KV = 'skip_agent_tasks';
 /** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
 const AI_MAX_FAILS = 3;
 /** 跨设备记忆包格式版本（SPEC 2.2 第 4 点） */
@@ -47,7 +50,33 @@ class Store {
     this.ensureColumn('conversations', 'ai_fail_count', 'INTEGER NOT NULL DEFAULT 0');
     // 浏览器插件快照版本（capturedAt）。旧快照后到时不覆盖新版；幂等补列，不推进 SCHEMA_VERSION
     this.ensureColumn('conversations', 'snapshot_at', 'INTEGER DEFAULT NULL');
+    // T9a：会话类型（chat / trivial / agent_task）。老库一律 chat，不做启动时重判
+    this.ensureColumn('conversations', 'ai_kind', "TEXT NOT NULL DEFAULT 'chat'");
+    this.ensureSkippedTables();
     this.ensureMcpTables();
+  }
+
+  /**
+   * T9a：被采集拦截 / 用户清理的执行记录表（幂等创建，不推进 SCHEMA_VERSION）。
+   * id 与 deleted_conversations 用同一套会话键；reason 取值 auto_ingest / manual_clean / restored。
+   */
+  ensureSkippedTables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS skipped_conversations (
+        id             TEXT PRIMARY KEY,
+        source         TEXT,
+        source_locator TEXT,
+        title          TEXT,
+        first_line     TEXT,
+        user_turns     INTEGER NOT NULL DEFAULT 0,
+        msg_count      INTEGER NOT NULL DEFAULT 0,
+        reason         TEXT NOT NULL,
+        project_id     TEXT,
+        backup_file    TEXT,
+        skipped_at     INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_skipped_reason ON skipped_conversations(reason, skipped_at DESC);
+    `);
   }
 
   /**
@@ -248,6 +277,22 @@ class Store {
   }
   setKv(k, v) {
     this.db.prepare('INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v);
+  }
+
+  /** 设置项「不抓取 AI 执行记录」：默认开启；显式存 '0' 才关闭 */
+  getSkipAgentTasksEnabled() {
+    const v = this.getKv(SKIP_AGENT_TASKS_KV);
+    return v === null || v === undefined ? true : String(v) !== '0';
+  }
+  setSkipAgentTasksEnabled(enabled) {
+    this.setKv(SKIP_AGENT_TASKS_KV, enabled ? '1' : '0');
+    return this.getSkipAgentTasksEnabled();
+  }
+
+  /** 读取一条 skipped 记录（不存在返回 null） */
+  getSkippedConversation(id) {
+    const row = this.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(String(id));
+    return row ? { ...row } : null;
   }
 
   /**
@@ -1508,6 +1553,7 @@ module.exports = {
   WEB_SOURCES,
   ALL_SOURCES,
   AI_MAX_FAILS,
+  SKIP_AGENT_TASKS_KV,
   hash,
   localDay,
   normWorkspacePath,
