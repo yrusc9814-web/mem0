@@ -5601,6 +5601,155 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2l. T9a-1 会话分类：agent_task / trivial / chat
+  // =====================================================================
+  {
+    const { classifyConversation, isFollowupSubstantive, scoreFirstMessage } = require(path.join(ROOT, 'src/main/classify'));
+    // 按需补足正文到 ≥300 字，只追加中性说明，保持首条既有特征原样
+    const pad = (text, n = 320) => {
+      let s = String(text);
+      while ([...s].length < n) s += '\n补充正文：这段说明只用于把首条补足到 300 字以上，不改变原有的工单与角色特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const S2 = pad([
+      '任务编号：T-002',
+      '目标：对应 Linear VAN-222（M0-2），在仓库根目录落盘锁定的 DESIGN.md …',
+      '范围：',
+      '- 只读参考输入：…',
+      '交付物：',
+    ].join('\n'));
+    const S3 = pad([
+      '请作为资深后端与数据架构师，对以下 GitHub 仓库进行深度代码审计…',
+      '【前置强约束（必读）】',
+      '1. 只读审计，不改代码。',
+      '【核心审查维度】',
+      '一致性与边界。',
+      '【输出格式】',
+      '按严重级别列表。',
+    ].join('\n'));
+    const S4 = pad([
+      '你是一位熟悉 Electron 和 Chrome 扩展性能的资深工程师。请审核我附上的源码…',
+      '一、产品背景',
+      '本地对话备份工具。',
+      '二、已经做过的优化',
+      '减少了主进程阻塞。',
+      '三、希望你重点看',
+      '插件桥与采集性能。',
+    ].join('\n'));
+    const first = (text) => [{ role: 'user', content: text }];
+    const withFollowups = (text, ...followups) => [
+      { role: 'user', content: text },
+      ...followups.map((x) => ({ role: 'user', content: x })),
+    ];
+
+    await t('2l classify', '4 个真实执行类首条 → agent_task（1/2 硬工单，3/4 软命中）', () => {
+      const expected = [[S1, true], [S2, true], [S3, false], [S4, false]];
+      for (const [text, hard] of expected) {
+        const r = classifyConversation(first(text));
+        assert.equal(r.kind, 'agent_task', text.slice(0, 30));
+        assert.equal(r.hard, hard);
+        assert.ok(r.score >= 2);
+      }
+    });
+
+    await t('2l classify', '附录 1 首条 + 各种续跑/附和后续 → 仍为 agent_task', () => {
+      for (const followup of [
+        '继续完成任务（任务文件 D:\\work\\tasks\\T-004-build-spike.md）',
+        '继续执行，如果报错就回滚',
+        '可以，按文档继续做不要改测试',
+        '继续',
+      ]) {
+        assert.equal(classifyConversation(withFollowups(S1, followup)).kind, 'agent_task', followup);
+      }
+    });
+
+    await t('2l classify', '硬工单：只有 1 条实质 + 2 条继续 → agent_task（实质 < 2）', () => {
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续', '继续')).kind, 'agent_task');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续')).kind, 'agent_task');
+    });
+
+    await t('2l classify', '硬工单：2 条实质追问且占后续 100% → chat', () => {
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？')).kind, 'chat');
+      // 2/4 = 50% 仍达到门槛；1/3 = 33% 不够
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？', '继续', '继续')).kind, 'chat');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续', '继续')).kind, 'agent_task');
+    });
+
+    await t('2l classify', '软命中：附录 4 首条 + 1 条追问 → chat；网页来源无后续 → chat', () => {
+      assert.equal(classifyConversation(withFollowups(S4, '为什么不用方案二？')).kind, 'chat');
+      assert.equal(classifyConversation(first(S4), { source: 'chatgpt-web' }).kind, 'chat');
+      assert.equal(classifyConversation(first(S3), { source: 'chatgpt-web' }).kind, 'agent_task', '有执行约束的网页来源不降权');
+    });
+
+    await t('2l classify', '首条 400 字普通需求（无特征）→ chat；<300 字即使有工单字段也不是 agent_task', () => {
+      assert.equal(classifyConversation(first('这是一段普通需求描述，需要实现一个列表页。'.repeat(20))).kind, 'chat');
+      const short = '任务编号：T-9\n目标：小任务\n范围：无\n验收标准：通过\n仅限工作区';
+      assert.ok([...short].length < 300);
+      assert.equal(scoreFirstMessage(short).hard, true, '工单特征本身满足硬工单计分');
+      assert.equal(classifyConversation(first(short)).kind, 'chat', '但正文不足 300 字仍不算 agent_task');
+    });
+
+    await t('2l classify', 'trivial：「你好」「谢谢」；含代码/路径/URL/附件/多轮/长回复都不是 trivial', () => {
+      assert.equal(classifyConversation([
+        { role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' },
+      ]).kind, 'trivial');
+      assert.equal(classifyConversation([
+        { role: 'user', content: '谢谢' }, { role: 'assistant', content: '不客气！' },
+      ]).kind, 'trivial');
+      assert.equal(classifyConversation([
+        { role: 'user', content: 'Electron 打包白屏怎么排查' }, { role: 'assistant', content: `${'排查过程。'.repeat(80)}\n\`\`\`js\nconsole.log(1)\n\`\`\`` },
+      ]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '这个怎么修' }], { strippedBlocks: 1 }).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '看下 D:\\work\\a.txt' }]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '看下 https://example.com/a' }]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '一' }, { role: 'user', content: '二' }, { role: 'user', content: '三' }]).kind, 'chat');
+    });
+
+    await t('2l classify', 'scoreFirstMessage：工单字段区分「验收/验收标准」「交付/交付物」，小节与角色、约束各计 1 分', () => {
+      const r = scoreFirstMessage([
+        '任务编号：T-1',
+        '**目标**：做一件事',
+        '## 范围：全仓库',
+        '- **验收标准**：通过',
+        '交付物：报告',
+        '【一】A',
+        '【二】B',
+        '【三】C',
+      ].join('\n'));
+      assert.deepEqual(r.fields.sort(), ['交付物', '任务编号', '目标', '范围', '验收标准'].sort());
+      assert.equal(r.fieldCount, 5);
+      assert.equal(r.fieldScore, 2);
+      assert.equal(r.sections, true);
+      assert.equal(r.role, false);
+      assert.equal(r.constraint, false);
+      assert.equal(r.score, 3);
+      assert.equal(scoreFirstMessage('你是一位工程师。\n仅限工作区').fieldCount, 0);
+      assert.equal(scoreFirstMessage('你是一位工程师。\n仅限工作区').score, 2);
+      assert.equal(scoreFirstMessage('目标：x').fieldScore, 1);
+      assert.equal(scoreFirstMessage('任务编号/目标/范围 都没有冒号').fieldScore, 0);
+    });
+
+    await t('2l classify', 'isFollowupSubstantive：续跑与短附和不算，问号/追问词/≥25 字算', () => {
+      assert.equal(isFollowupSubstantive('继续'), false);
+      assert.equal(isFollowupSubstantive('继续完成任务（任务文件 D:\\work\\tasks\\T-004.md）'), false);
+      assert.equal(isFollowupSubstantive('请继续'), false);
+      assert.equal(isFollowupSubstantive('可以，按文档继续做不要改测试'), false);
+      assert.equal(isFollowupSubstantive('为什么不用方案二？'), true);
+      assert.equal(isFollowupSubstantive('那 Windows 下权限怎么处理'), true);
+      assert.equal(isFollowupSubstantive('请把这段代码的边界条件、异常路径和并发行为都解释一遍'), true);
+      assert.equal(isFollowupSubstantive('`继续`'), false, '去掉反引号包裹内容后为空，按短附和');
+      assert.equal(isFollowupSubstantive('`继续` 这段代码）'), false, '剩余不足 25 字且无问号/追问词，按短附和');
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {
