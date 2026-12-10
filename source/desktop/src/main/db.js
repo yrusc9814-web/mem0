@@ -550,7 +550,7 @@ class Store {
         const locked = Number(existing.title_locked) === 1
           || Number(existing.project_locked) === 1
           || Number(existing.summary_locked) === 1;
-        const cls = classifyConversation(messages, this.classifyOptions(conv));
+        const cls = classifyConversation(messages, { source, strippedBlocks });
         let nextKind = curKind;
         if (curKind === 'trivial') {
           // trivial 变长（不再是极短寒暄）→ chat，进入正常整理；锁定时也允许这一条
@@ -724,6 +724,8 @@ class Store {
     for (const id of wanted) {
       const conv = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
       if (!conv) continue;
+      // 预览已排除锁定会话；这里再防一层，避免直接传 id 绕过界面锁
+      if (Number(conv.title_locked) === 1 || Number(conv.project_locked) === 1 || Number(conv.summary_locked) === 1) continue;
       const messages = this.db.prepare(`SELECT seq, role, content, created_at FROM messages
         WHERE conversation_id = ? ORDER BY seq`).all(id)
         .map((m) => ({ seq: m.seq, role: m.role, content: m.content, createdAt: m.created_at }));

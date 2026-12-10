@@ -2978,6 +2978,8 @@ const W = PANEL_WIDTH + INSET * 2;
     ['saveMemory', 'saveMemory'], ['moveMemory', 'moveMemory'], ['deleteMemory', 'deleteMemory'],
     ['batchImportMemories', 'batchImportMemories'], ['splitImportText', 'splitImportText'],
     ['saveAiConfig', 'saveAiConfig'], ['testAiConfig', 'testAiConfig'], ['fetchAiModels', 'fetchAiModels'], ['resolveAiModelEfforts', 'resolveAiModelEfforts'], ['organizeOld', 'organizeOld'],
+    ['setSkipAgentLogs', 'setSkipAgentLogs'], ['conversationKindCounts', 'conversationKindCounts'], ['previewAgentTaskCleanup', 'previewAgentTaskCleanup'],
+    ['cleanupAgentTasks', 'cleanupAgentTasks'], ['listSkippedConversations', 'listSkippedConversations'], ['restoreSkippedConversation', 'restoreSkippedConversation'],
     ['exportMemoryPack', 'exportMemoryPack'], ['importMemoryPack', 'importMemoryPack'],
   ];
   await test('preload 在 window.mem0 下暴露全部 v4 方法', () => {

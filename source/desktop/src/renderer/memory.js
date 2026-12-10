@@ -1302,12 +1302,13 @@
         h('div', { class: 'nm' }, '不抓取 AI 执行记录'),
         h('div', { class: 'ds' }, 'AI 写任务单、另一个 AI 执行的对话不再备份；极短的寒暄对话照常备份但不做 AI 整理。')),
       h('div', { class: 'end' }, h('label', { class: 'switch', title: '不抓取 AI 执行记录' }, skipSwitchInput, h('span'))));
+    const cleanupBtn = btn('btn danger', '清理 AI 执行记录', () => openCleanupPreview());
+    cleanupBtn.id = 'btn-cleanup-agent-tasks';
     const cleanupRow = h('div', { class: 'grow' },
       h('div', { class: 'grow-main' },
         h('div', { class: 'nm' }, '清理 AI 执行记录'),
         h('div', { class: 'ds' }, '删除已识别的执行记录，删除前自动导出 JSON 备份；事项、踩坑卡与记忆不受影响。')),
-      h('div', { class: 'end' }, btn('btn danger', '清理 AI 执行记录', () => openCleanupPreview())));
-    cleanupRow.children[1].children[0].id = 'btn-cleanup-agent-tasks';
+      h('div', { class: 'end' }, cleanupBtn));
     fill(box, head, cfgBox, old, skipRow, cleanupRow, ui.cleanupOpen ? cleanupPreviewBox() : null, skippedListBox());
     if (!ui.skippedLoaded && !ui.skippedLoading) loadSkippedConversations(0);
     syncEffortsFor(aiDraft.model || preset.model); // 首帧解析档位并按记忆恢复
