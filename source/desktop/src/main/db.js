@@ -7,7 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyConversation } = require('./classify');
+const { classifyConversation, isFollowupSubstantive } = require('./classify');
 
 const SCHEMA_VERSION = 2;
 /** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
@@ -366,7 +366,8 @@ class Store {
     const incomplete = conv.complete === false;
     let messages = (conv.messages || []).filter((m) => m && typeof m.content === 'string' && m.content.trim());
     return this.tx(() => {
-      const existing = this.db.prepare('SELECT id, title, title_locked, project_id, project_locked, stripped_blocks, original_title, snapshot_at FROM conversations WHERE id = ?').get(id);
+      const existing = this.db.prepare(`SELECT id, title, title_locked, project_id, project_locked, summary_locked, stripped_blocks,
+        original_title, snapshot_at, ai_kind, ai_msg_watermark FROM conversations WHERE id = ?`).get(id);
       // 来源文件中间有坏行：这是一份残缺快照。库里已有完整备份时整条不写（不覆盖、不截断），
       // 等文件修好后的完整读取再更新；库里还没有时照常写入（有总比没有好）。
       if (existing && incomplete) return { id, changed: false, added: 0, incomplete: true };
@@ -374,11 +375,56 @@ class Store {
       if (existing && snapshotAt !== null && existing.snapshot_at != null && Number(existing.snapshot_at) > snapshotAt) {
         return { id, changed: false, added: 0, stale: true };
       }
+      const skipEnabled = this.getSkipAgentTasksEnabled();
+      // 新会话入库时的会话类型：默认由下方分类决定（restored 分支会预先给定）
+      let newKind = null;
       if (!existing) {
         const tomb = this.db.prepare('SELECT msg_count FROM deleted_conversations WHERE id = ?').get(id);
         if (tomb) {
           if (messages.length <= tomb.msg_count) return { id, changed: false, added: 0, skipped: 'deleted' };
           this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?').run(id);
+        }
+        // T9a-3 第 2 步：不管开关开关，先看以前跳过 / 清理过的记录
+        const prior = this.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(id);
+        if (prior) {
+          if (prior.reason === 'restored') {
+            // 用户主动恢复过：当作普通会话入库，只写 trivial / chat（agent_task 视为 chat）
+            const cls = this._classifyKind(messages, conv);
+            newKind = cls === 'agent_task' ? 'chat' : cls;
+          } else if (prior.reason === 'manual_clean') {
+            return { id, changed: false, added: 0, skipped: 'agent_task' };
+          } else if (prior.reason === 'auto_ingest') {
+            const userTurns = countUserTurns(messages);
+            if (userTurns <= Number(prior.user_turns) || classifyConversation(messages, this.classifyOptions(conv)).kind === 'agent_task') {
+              // 轮数没变多（同一份快照重读）或重判仍是执行记录：只刷新统计，不入库
+              this.db.prepare(`UPDATE skipped_conversations SET user_turns = MAX(user_turns, ?), msg_count = MAX(msg_count, ?),
+                skipped_at = ? WHERE id = ?`)
+                .run(userTurns, messages.length, Date.now(), id);
+              return { id, changed: false, added: 0, skipped: 'agent_task' };
+            }
+            // 出现足够多的真人追问 → 放开这一条，后续按普通会话入库
+            this.db.prepare('DELETE FROM skipped_conversations WHERE id = ?').run(id);
+          }
+        }
+        if (newKind === null && skipEnabled) {
+          const cls = classifyConversation(messages, this.classifyOptions(conv));
+          if (cls.kind === 'agent_task') {
+            this._writeSkippedRow({
+              id,
+              source,
+              sourceLocator: conv.sourceLocator,
+              title: deriveTitle(messages) || '',
+              firstLine: firstUserText(messages).slice(0, 120),
+              userTurns: countUserTurns(messages),
+              msgCount: messages.length,
+              reason: 'auto_ingest',
+            });
+            return { id, changed: false, added: 0, skipped: 'agent_task' };
+          }
+          newKind = cls.kind;
+        } else if (newKind === null) {
+          const cls = classifyConversation(messages, this.classifyOptions(conv));
+          newKind = cls.kind === 'agent_task' ? 'chat' : cls.kind;
         }
       }
       // 网页长对话常常只渲染最近一部分消息（往上滚才加载更早的）。
@@ -445,9 +491,9 @@ class Store {
         const matched = conv.workspace ? this.matchProjectByWorkspace(conv.workspace) : null;
         projectId = matched ? matched.id : (conv.projectId || null);
         this.db.prepare(`INSERT INTO conversations(id, source, external_id, title, url, workspace, created_at, updated_at, message_count, ingest_method,
-          original_title, stripped_blocks, project_id, snapshot_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`).run(id, source, externalId, title, conv.url || null, conv.workspace || null,
-          createdAt, updatedAt, ingestMethod, originalTitle, strippedBlocks, projectId, snapshotAt);
+          original_title, stripped_blocks, project_id, snapshot_at, ai_kind)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`).run(id, source, externalId, title, conv.url || null, conv.workspace || null,
+          createdAt, updatedAt, ingestMethod, originalTitle, strippedBlocks, projectId, snapshotAt, newKind || 'chat');
       } else if (existing.project_locked === 1) {
         // 已静默锁定：保留库内 project_id，不做工作区自动覆盖
       } else if (conv.projectId !== undefined) {
@@ -495,6 +541,37 @@ class Store {
         changed = true;
         contentChanged = true;
       }
+      // T9a-3：已入库会话的 ai_kind 状态机（绝不在采集中删除会话）
+      const finalCount = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n;
+      if (existing) {
+        const curKind = existing.ai_kind || 'chat';
+        const locked = Number(existing.title_locked) === 1
+          || Number(existing.project_locked) === 1
+          || Number(existing.summary_locked) === 1;
+        const cls = classifyConversation(messages, this.classifyOptions(conv));
+        let nextKind = curKind;
+        if (curKind === 'trivial') {
+          // trivial 变长（不再是极短寒暄）→ chat，进入正常整理；锁定时也允许这一条
+          if (cls.kind !== 'trivial') nextKind = 'chat';
+        } else if (!locked && curKind === 'chat') {
+          // 开关开时重算；判为执行记录只改 ai_kind，绝不删除
+          if (skipEnabled && cls.kind === 'agent_task') nextKind = 'agent_task';
+        } else if (!locked && curKind === 'agent_task') {
+          // 只有新增的后续用户消息里出现「实质」且整段重判为 chat 才改回 chat
+          const newUsers = messages.slice(Math.min(oldCount, messages.length))
+            .filter((m) => m && m.role === 'user')
+            .map((m) => m.content);
+          if (newUsers.some((text) => isFollowupSubstantive(text)) && cls.kind === 'chat') nextKind = 'chat';
+        }
+        if (nextKind !== curKind) {
+          this.db.prepare('UPDATE conversations SET ai_kind = ? WHERE id = ?').run(nextKind, id);
+        }
+        if (nextKind === 'agent_task') {
+          // 执行记录不整理：水位直接推进到当前消息数（不写 ai_organized_at，便于以后回到 chat 时仍可整理）
+          this.db.prepare('UPDATE conversations SET ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?) WHERE id = ?')
+            .run(finalCount, id);
+        }
+      }
       const projectChanged = (!existing ? !!projectId : (existing.project_id == null ? null : existing.project_id) !== projectId);
       // 剥离块统计变大（同一会话重新采集到更多降噪块）也算需要落库的变更，但不影响 changed 语义
       const strippedGrew = strippedBlocks > (existing ? Number(existing.stripped_blocks) || 0 : 0);
@@ -502,12 +579,11 @@ class Store {
       // 仅改标题/归属/剥离统计不算内容变化，不重置计数。
       const failReset = contentChanged ? ', ai_fail_count = 0' : '';
       if (changed || projectChanged || strippedGrew) {
-        const count = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n;
         // title_locked=1 时 title 已在上面换成库内值，这里写回不会产生改动
         this.db.prepare(`UPDATE conversations SET title = COALESCE(NULLIF(?, ''), title), url = COALESCE(?, url),
           workspace = COALESCE(?, workspace), updated_at = MAX(COALESCE(updated_at,0), ?), message_count = ?,
           project_id = ?, original_title = COALESCE(original_title, ?), stripped_blocks = MAX(COALESCE(stripped_blocks, 0), ?)${failReset} WHERE id = ?`)
-          .run(title, conv.url || null, conv.workspace || null, updatedAt, count, projectId, originalTitle, strippedBlocks, id);
+          .run(title, conv.url || null, conv.workspace || null, updatedAt, finalCount, projectId, originalTitle, strippedBlocks, id);
       }
       // 新快照版本总是记录（即使内容没变）；旧版扩展不带 capturedAt 时不更新
       if (snapshotAt !== null) {
@@ -515,6 +591,31 @@ class Store {
       }
       return incomplete ? { id, changed, added, incomplete: true } : { id, changed, added };
     });
+  }
+
+  /** classifyConversation 的公共入参：来源 + 本轮剥离块数（取单调不减后的值） */
+  classifyOptions(conv) {
+    return { source: conv && conv.source, strippedBlocks: Number(conv && conv.strippedBlocks) || 0 };
+  }
+
+  /** 只返回 kind（含 agent_task），供 restored / 开关支路判断 */
+  _classifyKind(messages, conv) {
+    return classifyConversation(messages, this.classifyOptions(conv)).kind;
+  }
+
+  /** 写入/更新一条 skipped 记录（采集自动跳过、用户清理、恢复共用同一套字段） */
+  _writeSkippedRow({ id, source, sourceLocator, title, firstLine, userTurns, msgCount, reason, projectId, backupFile, skippedAt }) {
+    this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line, user_turns, msg_count,
+      reason, project_id, backup_file, skipped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source = excluded.source, source_locator = excluded.source_locator,
+        title = excluded.title, first_line = excluded.first_line, user_turns = excluded.user_turns,
+        msg_count = excluded.msg_count, reason = excluded.reason, project_id = excluded.project_id,
+        backup_file = excluded.backup_file, skipped_at = excluded.skipped_at`)
+      .run(id, source == null ? null : String(source), sourceLocator == null ? null : String(sourceLocator),
+        title == null ? null : String(title), firstLine == null ? null : String(firstLine),
+        Number(userTurns) || 0, Number(msgCount) || 0, String(reason), projectId == null ? null : String(projectId),
+        backupFile == null ? null : String(backupFile),
+        Number.isFinite(Number(skippedAt)) && Number(skippedAt) > 0 ? Number(skippedAt) : Date.now());
   }
 
   // ---------- 查询 ----------
@@ -1470,6 +1571,17 @@ function deriveTitle(messages) {
   const first = messages.find((m) => m.role === 'user');
   if (!first) return '';
   return first.content.replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+/** 首条用户消息原文（skipped.first_line 用；找不到返回空串） */
+function firstUserText(messages) {
+  const first = (Array.isArray(messages) ? messages : []).find((m) => m && m.role === 'user' && typeof m.content === 'string');
+  return first ? first.content.trim() : '';
+}
+
+/** 用户轮数（只看 role='user'） */
+function countUserTurns(messages) {
+  return (Array.isArray(messages) ? messages : []).filter((m) => m && m.role === 'user').length;
 }
 
 function snippet(text, terms, radius = 80) {

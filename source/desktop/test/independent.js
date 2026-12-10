@@ -35,7 +35,7 @@ Object.assign(process.env, {
 
 const ROOT = path.resolve(__dirname, '..');
 const { dataDir, sourceRoots, mcpToken } = require(path.join(ROOT, 'src/main/paths'));
-const { Store, MEMORY_GROUPS, ALL_SOURCES, AI_MAX_FAILS } = require(path.join(ROOT, 'src/main/db'));
+const { Store, MEMORY_GROUPS, ALL_SOURCES, AI_MAX_FAILS, hash } = require(path.join(ROOT, 'src/main/db'));
 const { LocalIngestor, ADAPTERS } = require(path.join(ROOT, 'src/main/ingest'));
 const { startMcpServer } = require(path.join(ROOT, 'src/main/mcp'));
 const { startBridge } = require(path.join(ROOT, 'src/main/bridge'));
@@ -5826,6 +5826,218 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.match(src, /const sourceUrl = typeof c\.url === 'string' && \/\^https:\\\/\\\/\/\.test\(c\.url\)/);
       const ingestSrc = fs.readFileSync(path.join(ROOT, 'src/main/ingest.js'), 'utf8');
       assert.match(ingestSrc, /sourceLocator:\s*file/);
+    });
+  }
+
+  // =====================================================================
+  // 2n. T9a-3 采集拦截与已入库状态机
+  // =====================================================================
+  {
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const agentMsgs = (extra = []) => [{ role: 'user', content: S1 }, { role: 'assistant', content: '收到，开始执行。' }, ...extra];
+    const chatMsgs = [
+      { role: 'user', content: '我们讨论一下项目排期和风险。' },
+      { role: 'assistant', content: '好的，先拆解里程碑。' },
+      { role: 'user', content: '下周三之前能完成吗？' },
+      { role: 'assistant', content: '需要再确认依赖。' },
+    ];
+    const base = (source, externalId, extra = {}) => ({ source, externalId, ingestMethod: 'local', ...extra });
+
+    await t('2n 采集拦截', 'agent_task 新会话不入库、写 skipped（含来源/定位/首句/轮数/消息数）', () => {
+      const s = freshStore();
+      const conv = base('claude-code', 'agent-new', { sourceLocator: '/x/agent.jsonl' });
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(r.changed, false);
+      assert.equal(r.added, 0);
+      assert.equal(r.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 0);
+      const row = s.getSkippedConversation(r.id);
+      assert.equal(row.reason, 'auto_ingest');
+      assert.equal(row.source, 'claude-code');
+      assert.equal(row.source_locator, '/x/agent.jsonl');
+      assert.equal(row.user_turns, 1);
+      assert.equal(row.msg_count, 2);
+      assert.equal(row.first_line, S1.slice(0, 120));
+      assert.ok(row.title);
+      assert.ok(row.skipped_at > 0);
+      s.close();
+    });
+
+    await t('2n 采集拦截', '同一会话重复 upsert（ZCode/DimCode 整库重读）不会加回，也不新增 skipped 行', () => {
+      const s = freshStore();
+      const conv = base('dimcode', 'agent-repeat');
+      const a = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      const b = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(a.id, b.id);
+      assert.equal(b.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, 1);
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'auto_ingest 会话后续出现 2 条实质追问 → 放开并正常入库为 chat', () => {
+      const s = freshStore();
+      const conv = base('zcode', 'agent-wake');
+      const first = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(first.skipped, 'agent_task');
+      const r = s.upsertConversation({
+        ...conv,
+        messages: agentMsgs([
+          { role: 'user', content: '为什么不用方案二？' },
+          { role: 'assistant', content: '方案二有兼容性问题。' },
+          { role: 'user', content: '那 Windows 下权限怎么处理？' },
+        ]),
+      });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(r.changed, true);
+      const row = s.getConversation(r.id, { limit: 100 });
+      assert.ok(row);
+      assert.equal(row.ai_kind, 'chat');
+      assert.equal(s.getSkippedConversation(r.id), null, '放行后删除 skipped 行');
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'auto_ingest 只多 1 条继续指令仍跳过（轮数变多但重判仍是执行记录）', () => {
+      const s = freshStore();
+      const conv = base('dimcode', 'agent-keep');
+      s.upsertConversation({ ...conv, messages: agentMsgs() });
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs([{ role: 'user', content: '继续' }]) });
+      assert.equal(r.skipped, 'agent_task');
+      const row = s.getSkippedConversation(r.id);
+      assert.equal(row.user_turns, 2);
+      assert.equal(row.msg_count, 3);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'manual_clean 永不回来（开关开/关都一样），且墓碑优先于 skipped', () => {
+      const s = freshStore();
+      const id = hash('codex', 'manual-clean');
+      s._writeSkippedRow({ id, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const r = s.upsertConversation({ ...base('codex', 'manual-clean'), messages: agentMsgs() });
+      assert.equal(r.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      s.setSkipAgentTasksEnabled(false);
+      const r2 = s.upsertConversation({ ...base('codex', 'manual-clean'), messages: agentMsgs() });
+      assert.equal(r2.skipped, 'agent_task', '开关关闭时 manual_clean 仍不回来');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+
+      // 墓碑优先级：同 id 的 deleted_conversations 命中时返回 deleted，不落到 skipped
+      const tombConv = base('codex', 'tomb-skip');
+      const c = s.upsertConversation({ ...tombConv, messages: [{ role: 'user', content: '普通聊天问题' }, { role: 'assistant', content: '回答' }] });
+      s.deleteConversation(c.id);
+      s._writeSkippedRow({ id: c.id, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const r3 = s.upsertConversation({ ...tombConv, messages: [{ role: 'user', content: '普通聊天问题' }, { role: 'assistant', content: '回答' }] });
+      assert.equal(r3.skipped, 'deleted', '墓碑判断必须优先于 skipped');
+      s.close();
+    });
+
+    await t('2n 采集拦截', '开关关闭：auto_ingest / manual_clean 仍不回来，全新执行类会话正常入库且 ai_kind=chat', () => {
+      const s = freshStore();
+      const autoConv = base('zcode', 'sw-auto');
+      s.upsertConversation({ ...autoConv, messages: agentMsgs() });
+      const mcId = hash('codex', 'sw-manual');
+      s._writeSkippedRow({ id: mcId, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      s.setSkipAgentTasksEnabled(false);
+      assert.equal(s.upsertConversation({ ...autoConv, messages: agentMsgs() }).skipped, 'agent_task');
+      assert.equal(s.upsertConversation({ ...base('codex', 'sw-manual'), messages: agentMsgs() }).skipped, 'agent_task');
+      const fresh = s.upsertConversation({ ...base('codex', 'sw-new-agent'), messages: agentMsgs() });
+      assert.notEqual(fresh.skipped, 'agent_task');
+      assert.equal(s.getConversation(fresh.id, { limit: 10 }).ai_kind, 'chat', '开关关闭时 agent_task 也写 chat');
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'restored 的会话被 upsert 时正常入库，ai_kind 只取 trivial/chat', () => {
+      const s = freshStore();
+      const conv = base('claude-code', 'agent-restored', { sourceLocator: '/x/restored.jsonl' });
+      const first = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      s.db.prepare("UPDATE skipped_conversations SET reason = 'restored' WHERE id = ?").run(first.id);
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(s.getConversation(r.id, { limit: 10 }).ai_kind, 'chat', 'agent_task 在 restored 分支视为 chat');
+      assert.equal(s.getSkippedConversation(first.id).reason, 'restored');
+      // 极短寒暄恢复后仍按 trivial 入库
+      const tExt = base('codex', 'trivial-restored');
+      const tId = hash('codex', 'trivial-restored');
+      s._writeSkippedRow({ id: tId, source: 'codex', reason: 'restored', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const tr = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'trivial');
+      s.close();
+    });
+
+    await t('2n 状态机', 'trivial 变长 → chat；chat 后来判 agent_task 只改 ai_kind、不删会话', () => {
+      const s = freshStore();
+      const tExt = base('codex', 'st-trivial');
+      const tr = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'trivial');
+      s.upsertConversation({ ...tExt, messages: [
+        { role: 'user', content: '你好' },
+        { role: 'assistant', content: '你好！有什么可以帮你？' },
+        { role: 'user', content: 'Electron 打包白屏怎么排查？' },
+        { role: 'assistant', content: `${'先看主进程日志与渲染进程控制台。'.repeat(20)}\n\`\`\`js\nconsole.log(1)\n\`\`\`` },
+      ] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'chat');
+
+      const cExt = base('codex', 'st-chat-agent');
+      const c = s.upsertConversation({ ...cExt, messages: chatMsgs });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'chat');
+      const r = s.upsertConversation({ ...cExt, messages: agentMsgs() });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'agent_task');
+      assert.ok(s.getConversation(c.id, { limit: 10 }), '绝不在采集中删除会话');
+      assert.ok(s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(c.id).n >= 2);
+      s.close();
+    });
+
+    await t('2n 状态机', 'agent_task 收到「继续」保持并推进水位；收到实质讨论 → chat', () => {
+      const s = freshStore();
+      const ext = base('codex', 'st-agent-keep');
+      const c = s.upsertConversation({ ...ext, messages: chatMsgs });
+      s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'agent_task');
+      s.upsertConversation({ ...ext, messages: agentMsgs([{ role: 'user', content: '继续' }]) });
+      let row = s.db.prepare('SELECT ai_kind, ai_msg_watermark, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'agent_task');
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count), '水位推进到当前消息数');
+      s.upsertConversation({ ...ext, messages: agentMsgs([
+        { role: 'user', content: '为什么不用方案二？' },
+        { role: 'assistant', content: '方案二不兼容。' },
+        { role: 'user', content: '那 Windows 下权限怎么处理？' },
+      ]) });
+      row = s.db.prepare('SELECT ai_kind FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'chat', '出现实质讨论后回到 chat');
+      s.close();
+    });
+
+    await t('2n 状态机', '锁定会话不改判 agent_task（trivial 变长例外可改 chat）', () => {
+      const s = freshStore();
+      const lExt = base('codex', 'st-locked');
+      const c = s.upsertConversation({ ...lExt, messages: chatMsgs });
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(c.id);
+      s.upsertConversation({ ...lExt, messages: agentMsgs() });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'chat');
+
+      const tExt = base('codex', 'st-locked-trivial');
+      const t = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }] });
+      s.db.prepare('UPDATE conversations SET summary_locked = 1 WHERE id = ?').run(t.id);
+      s.upsertConversation({ ...tExt, messages: [
+        { role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' },
+        { role: 'user', content: 'Electron 打包白屏怎么排查？' }, { role: 'assistant', content: '看日志。'.repeat(100) },
+      ] });
+      assert.equal(s.getConversation(t.id, { limit: 10 }).ai_kind, 'chat', 'trivial 变长即使锁定也允许改 chat');
+      s.close();
     });
   }
 
