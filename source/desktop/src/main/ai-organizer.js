@@ -34,6 +34,21 @@ const AI_KEY_KV = 'ai_api_key';
 /** 首次启用 AI 自动整理时记录的时间水位线（SPEC 3.5） */
 const AI_ENABLE_WATERMARK_KV = 'ai_enable_watermark';
 
+/** T9a：agent_task 首条示例（prompt 里各截前 60 字） */
+const AGENT_TASK_FIRST_LINES = [
+  '任务编号：T-004\n目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…\n范围：\n- 可新增/可修改（仅限工作区 D:\\work\\glint）…\n验收标准：…',
+  '任务编号：T-002\n目标：对应 Linear VAN-222（M0-2），在仓库根目录落盘锁定的 DESIGN.md …\n范围：\n- 只读参考输入：…\n交付物：…',
+  '请作为资深后端与数据架构师，对以下 GitHub 仓库进行深度代码审计…\n【前置强约束（必读）】\n1. …\n【核心审查维度】\n…\n【输出格式】\n…',
+  '你是一位熟悉 Electron 和 Chrome 扩展性能的资深工程师。请审核我附上的源码…\n一、产品背景\n…\n二、已经做过的优化\n…\n三、希望你重点看\n…',
+];
+const CONVERSATION_KINDS = ['chat', 'trivial', 'agent_task'];
+
+/** 会话类型归一化：非法/缺省一律按 chat 处理 */
+function normalizeConversationKind(value) {
+  const kind = String(value == null ? '' : value).trim().toLowerCase();
+  return CONVERSATION_KINDS.includes(kind) ? kind : 'chat';
+}
+
 /** 粘贴导入可选的「新建推进事项」目标 */
 const NEW_PROJECT_TARGET = '__new_project__';
 /** 后台自动整理唯一允许写入的常驻分组（代码写死，绝不由模型决定） */
@@ -596,6 +611,10 @@ function isValidOrganizeResult(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   if (typeof data.summary !== 'string' || !data.summary.trim()) return false;
   if (data.shortTitle !== undefined && (typeof data.shortTitle !== 'string' || !data.shortTitle.trim())) return false;
+  if (data.conversationKind !== undefined) {
+    if (typeof data.conversationKind !== 'string') return false;
+    if (!CONVERSATION_KINDS.includes(data.conversationKind.trim().toLowerCase())) return false;
+  }
   if (data.decisions !== undefined && !isStringArray(data.decisions)) return false;
   if (data.nextStep !== undefined && typeof data.nextStep !== 'string') return false;
   if (data.projectMatch !== undefined) {
@@ -630,6 +649,7 @@ function buildOrganizePrompt(projects, transcript, workspace) {
     '你是本地对话整理助手。请只输出一个 JSON 对象，不要输出 Markdown 说明。',
     'JSON 结构（必须严格按此字段名与类型输出）：',
     '{',
+    '  "conversationKind": "chat" | "trivial" | "agent_task",',
     '  "shortTitle": string,',
     '  "summary": string,',
     '  "decisions": string[],',
@@ -651,6 +671,12 @@ function buildOrganizePrompt(projects, transcript, workspace) {
     '  }',
     '}',
     '字段说明：',
+    '- conversationKind: "chat" | "trivial" | "agent_task"（会话类型，用于决定是否整理）',
+    '会话类型判断：',
+    '- agent_task：一个 AI 写好任务单、另一个 AI 执行的执行记录（首条通常是 300 字以上、含任务编号/目标/范围/验收等工单字段，或【】小节与执行约束，后续用户消息多为「继续」）。',
+    '- trivial：「你好」「谢谢」「在吗」这类极短寒暄，通常 1~2 轮、没有代码/路径/附件。',
+    '- chat：其余正常对话。注意：真人自己写的结构化长需求、随后亲自讨论的，是 chat，不要判成 agent_task。',
+    ...AGENT_TASK_FIRST_LINES.map((line, i) => `- agent_task 示例 ${i + 1}（截前 60 字）：${[...line].slice(0, 60).join('').replace(/\s+/g, ' ')}`),
     '- shortTitle: string（简明中文短标题）',
     '- summary: string（1~2 句话核心摘要）',
     '- decisions: string[]（已拍板结论，无则 []）',
@@ -1928,6 +1954,10 @@ class AiOrganizer {
         this._bumpAiFail(id);
         return null;
       }
+      // T9a-4：结果写入前再查一次，会话已被清理 / 跳过则丢弃本次结果，不计失败
+      const skipped = typeof this.store.getSkippedConversation === 'function' ? this.store.getSkippedConversation(id) : null;
+      if (skipped && (skipped.reason === 'auto_ingest' || skipped.reason === 'manual_clean')) return null;
+      if (!this.store.getConversation(id, { fromSeq: 0, limit: 1 })) return null;
       // 水位用本次实际送审的消息条数，请求飞行期间新入库的消息留给下一轮
       const result = this._applyOrganization(conv, data, messages.length);
       if (result) this._refreshUnorganizedCount();
@@ -1952,6 +1982,55 @@ class AiOrganizer {
   _applyOrganization(conv, data, sentCount) {
     const fresh = this.store.getConversation(conv.id, { fromSeq: 0, limit: 1 });
     if (!fresh) return null;
+    // T9a-4：写入前再查一次，会话已被清理 / 跳过则丢弃本次结果（不计失败）
+    if (typeof this.store.getSkippedConversation === 'function') {
+      const skipped = this.store.getSkippedConversation(fresh.id);
+      if (skipped && (skipped.reason === 'auto_ingest' || skipped.reason === 'manual_clean')) return null;
+    }
+    const sent = Number(sentCount);
+    const watermark = Number.isFinite(sent) && sent >= 0
+      ? Math.min(sent, Number(fresh.message_count) || 0)
+      : (Number(fresh.message_count) || 0);
+    const now = Number(this.now());
+    const organizedAt = Number.isFinite(now) && now > 0 ? now : Date.now();
+    // 任一锁：忽略模型给的会话类型，按 chat 原逻辑处理（各字段锁仍在 applyAiOrganization 内生效）
+    const locked = Number(fresh.title_locked) === 1
+      || Number(fresh.project_locked) === 1
+      || Number(fresh.summary_locked) === 1;
+    const kind = locked ? 'chat' : normalizeConversationKind(data.conversationKind);
+
+    if (kind === 'agent_task') {
+      // 执行记录：不写标题 / 摘要 / 事项 / 踩坑卡，只改 ai_kind 并推进水位
+      const row = this.store.applyAiOrganization(fresh.id, { aiKind: 'agent_task', aiMsgWatermark: watermark });
+      return row ? {
+        id: row.id,
+        kind: 'agent_task',
+        organizedAt: row.ai_organized_at,
+        messageWatermark: row.ai_msg_watermark,
+      } : null;
+    }
+
+    if (kind === 'trivial') {
+      // 极短会话：只写 shortTitle（遵守 title_locked），不写摘要 / 事项 / 踩坑卡
+      const patch = { aiKind: 'trivial', aiOrganizedAt: organizedAt, aiMsgWatermark: watermark };
+      const shortTitle = nonEmptyString(data.shortTitle).slice(0, 300);
+      if (shortTitle && Number(fresh.title_locked) === 0) patch.title = shortTitle;
+      const row = this.store.applyAiOrganization(fresh.id, patch);
+      return row ? {
+        id: row.id,
+        kind: 'trivial',
+        title: row.title,
+        summary: row.summary,
+        decisions: row.decisions,
+        nextStep: row.next_step,
+        projectId: row.project_id,
+        pitfallCardId: null,
+        organizedAt: row.ai_organized_at,
+        messageWatermark: row.ai_msg_watermark,
+      } : null;
+    }
+
+    // chat 或缺省：原逻辑
     const patch = {};
 
     const shortTitle = nonEmptyString(data.shortTitle).slice(0, 300);
@@ -1977,10 +2056,8 @@ class AiOrganizer {
 
     const pitfall = this._applyPitfallCard(fresh, data.pitfallCard);
 
-    const organizedAt = Number(this.now());
-    patch.aiOrganizedAt = Number.isFinite(organizedAt) && organizedAt > 0 ? organizedAt : Date.now();
-    const sent = Number(sentCount);
-    patch.aiMsgWatermark = Number.isFinite(sent) && sent >= 0 ? Math.min(sent, Number(fresh.message_count) || 0) : (Number(fresh.message_count) || 0);
+    patch.aiOrganizedAt = organizedAt;
+    patch.aiMsgWatermark = watermark;
 
     const row = this.store.applyAiOrganization(fresh.id, patch);
     // B2b：会话写入归属后再补一次（此时本次会话已算作目标名下，可参与多数目录统计）
@@ -1990,6 +2067,7 @@ class AiOrganizer {
     }
     return row ? {
       id: row.id,
+      kind: 'chat',
       title: row.title,
       summary: row.summary,
       decisions: row.decisions,
@@ -2240,6 +2318,9 @@ module.exports = {
   parseOrganizerJson,
   deriveShortTitle,
   normalizeProjectName,
+  normalizeConversationKind,
+  CONVERSATION_KINDS,
+  isValidOrganizeResult,
   splitPastedTextToDrafts,
   AiOrganizer,
 };

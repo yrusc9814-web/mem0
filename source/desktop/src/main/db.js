@@ -487,8 +487,8 @@ class Store {
       );
       let projectId = existing && existing.project_id != null ? existing.project_id : null;
       if (!existing) {
-        // 新会话：按工作区自动归属；显式传入的 projectId 仅在未命中时兜底
-        const matched = conv.workspace ? this.matchProjectByWorkspace(conv.workspace) : null;
+        // 新会话：只有普通会话才按工作区自动归属（短会话 / 执行记录不挂靠）；显式传入的 projectId 仅在未命中时兜底
+        const matched = newKind === 'chat' && conv.workspace ? this.matchProjectByWorkspace(conv.workspace) : null;
         projectId = matched ? matched.id : (conv.projectId || null);
         this.db.prepare(`INSERT INTO conversations(id, source, external_id, title, url, workspace, created_at, updated_at, message_count, ingest_method,
           original_title, stripped_blocks, project_id, snapshot_at, ai_kind)
@@ -499,8 +499,8 @@ class Store {
       } else if (conv.projectId !== undefined) {
         // 内部路径显式指定归属
         projectId = conv.projectId || null;
-      } else if (!projectId && (conv.workspace || existing.workspace)) {
-        // 未静默锁定且尚未关联：工作区命中活跃事项时自动关联
+      } else if (!projectId && (conv.workspace || existing.workspace) && (existing.ai_kind || 'chat') === 'chat') {
+        // 未静默锁定、尚未关联且当前是普通会话：工作区命中活跃事项时自动关联
         const matched = this.matchProjectByWorkspace(conv.workspace || existing.workspace);
         if (matched) projectId = matched.id;
       }
@@ -566,11 +566,20 @@ class Store {
         if (nextKind !== curKind) {
           this.db.prepare('UPDATE conversations SET ai_kind = ? WHERE id = ?').run(nextKind, id);
         }
-        if (nextKind === 'agent_task') {
+        if (nextKind === 'trivial') {
+          // T9a-4：极短会话不调模型、不建事项；水位直接推进到当前消息数，标记已整理、不计失败
+          this.db.prepare(`UPDATE conversations SET ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?),
+            ai_organized_at = COALESCE(ai_organized_at, ?), ai_fail_count = 0 WHERE id = ?`)
+            .run(finalCount, Date.now(), id);
+        } else if (nextKind === 'agent_task') {
           // 执行记录不整理：水位直接推进到当前消息数（不写 ai_organized_at，便于以后回到 chat 时仍可整理）
           this.db.prepare('UPDATE conversations SET ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?) WHERE id = ?')
             .run(finalCount, id);
         }
+      } else if (newKind === 'trivial') {
+        // 新入库的极短会话：直接标记已整理，后台整理不会捞到它
+        this.db.prepare(`UPDATE conversations SET ai_msg_watermark = ?, ai_organized_at = ?, ai_fail_count = 0 WHERE id = ?`)
+          .run(finalCount, Date.now(), id);
       }
       const projectChanged = (!existing ? !!projectId : (existing.project_id == null ? null : existing.project_id) !== projectId);
       // 剥离块统计变大（同一会话重新采集到更多降噪块）也算需要落库的变更，但不影响 changed 语义
@@ -714,7 +723,7 @@ class Store {
       ai_organized_at, ai_msg_watermark
       FROM conversations
       WHERE updated_at < ? AND ai_organized_at IS NULL AND message_count >= 2
-        AND ai_fail_count < ?
+        AND COALESCE(ai_kind, 'chat') = 'chat' AND ai_fail_count < ?
       ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, AI_MAX_FAILS, n);
   }
 
@@ -724,7 +733,7 @@ class Store {
     if (!Number.isFinite(wm)) return 0;
     const row = this.db.prepare(`SELECT COUNT(*) AS n FROM conversations
       WHERE updated_at < ? AND ai_organized_at IS NULL AND message_count >= 2
-        AND ai_fail_count < ?`).get(wm, AI_MAX_FAILS);
+        AND COALESCE(ai_kind, 'chat') = 'chat' AND ai_fail_count < ?`).get(wm, AI_MAX_FAILS);
     return Number(row && row.n) || 0;
   }
 
@@ -753,7 +762,7 @@ class Store {
       ai_organized_at, ai_msg_watermark
       FROM conversations
       WHERE updated_at >= ? AND updated_at <= ? AND message_count >= 2 AND message_count > ai_msg_watermark
-        AND ai_fail_count < ?
+        AND COALESCE(ai_kind, 'chat') = 'chat' AND ai_fail_count < ?
       ORDER BY updated_at ASC, id ASC LIMIT ?`).all(wm, before, AI_MAX_FAILS, n);
   }
 
@@ -764,7 +773,7 @@ class Store {
    * - projectId 必须是真实存在且未归档的事项；
    * - 只更新会话元数据，不触碰 messages 表，也不改 updated_at。
    */
-  applyAiOrganization(id, { title, summary, decisions, nextStep, projectId, aiOrganizedAt, aiMsgWatermark } = {}) {
+  applyAiOrganization(id, { title, summary, decisions, nextStep, projectId, aiOrganizedAt, aiMsgWatermark, aiKind } = {}) {
     return this.tx(() => {
       const existing = this.db.prepare(`SELECT id, title, original_title, title_locked, project_id, project_locked, message_count,
         summary, decisions_json, summary_locked FROM conversations WHERE id = ?`).get(id);
@@ -809,10 +818,14 @@ class Store {
         sets.push('ai_fail_count = 0');
       }
       if (aiMsgWatermark !== undefined) { sets.push('ai_msg_watermark = ?'); args.push(Number(aiMsgWatermark) || 0); }
+      if (aiKind !== undefined) {
+        const kind = String(aiKind);
+        if (['chat', 'trivial', 'agent_task'].includes(kind)) { sets.push('ai_kind = ?'); args.push(kind); }
+      }
       if (sets.length) this.db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...args, id);
       const row = this.db.prepare(`SELECT id, source, title, original_title, url, workspace, created_at, updated_at, message_count,
         ingest_method, project_id, summary, decisions_json, next_step, stripped_blocks, title_locked, project_locked,
-        summary_locked, ai_organized_at, ai_msg_watermark FROM conversations WHERE id = ?`).get(id);
+        summary_locked, ai_organized_at, ai_msg_watermark, ai_kind FROM conversations WHERE id = ?`).get(id);
       return row ? { ...row, decisions: parseJsonArray(row.decisions_json) } : null;
     });
   }
@@ -1191,7 +1204,8 @@ class Store {
   /** 把存量「未静默锁定且未关联」的会话按工作区重新归属到最具体的活跃事项，返回关联条数 */
   _autoAssignConversations() {
     const rows = this.db.prepare(`SELECT id, workspace FROM conversations
-      WHERE project_locked = 0 AND project_id IS NULL AND workspace IS NOT NULL AND TRIM(workspace) <> ''`).all();
+      WHERE project_locked = 0 AND project_id IS NULL AND workspace IS NOT NULL AND TRIM(workspace) <> ''
+        AND COALESCE(ai_kind, 'chat') = 'chat'`).all();
     const upd = this.db.prepare('UPDATE conversations SET project_id = ? WHERE id = ? AND project_locked = 0 AND project_id IS NULL');
     let n = 0;
     for (const r of rows) {

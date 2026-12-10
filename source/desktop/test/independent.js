@@ -2762,7 +2762,13 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   // =====================================================================
   {
     const store = freshStore();
-    const up = (externalId, messages, extra = {}) => store.upsertConversation({ source: 'claude-code', externalId, ingestMethod: 'local', messages, ...extra });
+    const up = (externalId, messages, extra = {}) => {
+      const out = store.upsertConversation({ source: 'claude-code', externalId, ingestMethod: 'local', messages, ...extra });
+      // T9a：本节检验工作区归属/静默锁，测试正文很短会被判 trivial；显式标成 chat 保持原用例语义
+      store.db.prepare("UPDATE conversations SET ai_kind = 'chat' WHERE id = ?").run(out.id);
+      if (extra.workspace) store._autoAssignConversations();
+      return out;
+    };
     const rowOf = (externalId) => store.db.prepare("SELECT * FROM conversations WHERE source='claude-code' AND external_id=?").get(externalId);
     const msg = (text) => [{ role: 'user', content: text }];
 
@@ -4168,14 +4174,19 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     const enable = (org) => org.saveConfig({
       enabled: true, provider: 'openai', baseUrl: mockBase, model: 'mock-model', apiKey: 'test-key-1234567890',
     });
-    const addConv = (store, externalId, contents, updatedAt) => store.upsertConversation({
-      source: 'claude-code',
-      externalId,
-      ingestMethod: 'local',
-      createdAt: updatedAt - 1000,
-      updatedAt,
-      messages: contents.map((content, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content })),
-    });
+    const addConv = (store, externalId, contents, updatedAt) => {
+      const out = store.upsertConversation({
+        source: 'claude-code',
+        externalId,
+        ingestMethod: 'local',
+        createdAt: updatedAt - 1000,
+        updatedAt,
+        messages: contents.map((content, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content })),
+      });
+      // T9a：本节检验 AI 整理本身；测试正文很短会被判 trivial，显式标成 chat 保持原用例语义
+      store.db.prepare("UPDATE conversations SET ai_kind = 'chat', ai_organized_at = NULL, ai_msg_watermark = 0 WHERE id = ?").run(out.id);
+      return out;
+    };
     const waitFor = async (fn, timeout = 2000) => {
       const started = Date.now();
       while (!fn()) {
@@ -6038,6 +6049,179 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       ] });
       assert.equal(s.getConversation(t.id, { limit: 10 }).ai_kind, 'chat', 'trivial 变长即使锁定也允许改 chat');
       s.close();
+    });
+  }
+
+  // =====================================================================
+  // 2o. T9a-4 AI 整理：候选排除、水位推进、模型会话类型与写库红线
+  // =====================================================================
+  {
+    const { AiOrganizer, buildOrganizePrompt, isValidOrganizeResult, normalizeConversationKind } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const T9A_NOW = 1_800_000_900_000;
+    const makeOrg = (store, content, now = T9A_NOW) => {
+      const requests = [];
+      const fetchImpl = async (url, opts) => {
+        requests.push(JSON.parse(opts.body));
+        const text = typeof content === 'function' ? content(store) : content;
+        const body = typeof text === 'string' ? text : JSON.stringify(text);
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: body } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store, fetchImpl, now: () => now, idleMs: 100, checkIntervalMs: 10 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      return { org, requests };
+    };
+    const chatMsgs = [
+      { role: 'user', content: '我们讨论一下这个项目的排期、依赖和风险，先拆里程碑再排人力。' },
+      { role: 'assistant', content: '好的，先把依赖列出来，再估算每个里程碑的工作量。' },
+    ];
+    const mkChat = (store, ext, updatedAt) => store.upsertConversation({
+      source: 'claude-code', externalId: ext, ingestMethod: 'local', updatedAt,
+      messages: chatMsgs,
+    });
+    const chatReply = {
+      conversationKind: 'chat', shortTitle: '模型标题', summary: '模型摘要', decisions: ['模型结论'],
+      nextStep: '模型下一步', projectMatch: { action: 'none' }, pitfallCard: null,
+    };
+
+    await t('2o 候选', '三个候选查询都排除 trivial / agent_task，只返回 chat', () => {
+      const s = freshStore();
+      const ids = {};
+      for (const kind of ['chat', 'trivial', 'agent_task']) {
+        const c = mkChat(s, `cand-${kind}`, T9A_NOW - 10_000);
+        s.db.prepare('UPDATE conversations SET ai_kind = ?, ai_organized_at = NULL, ai_msg_watermark = 0 WHERE id = ?').run(kind, c.id);
+        ids[kind] = c.id;
+      }
+      const idle = s.listAiIdleCandidates({ watermark: T9A_NOW - 60_000, idleBefore: T9A_NOW, limit: 50 });
+      assert.deepEqual(idle.map((x) => x.id), [ids.chat]);
+      const old = s.listAiOldCandidates({ watermark: T9A_NOW, limit: 50 });
+      assert.deepEqual(old.map((x) => x.id), [ids.chat]);
+      assert.equal(s.countAiOldCandidates(T9A_NOW), 1);
+      s.close();
+    });
+
+    await t('2o trivial', 'trivial 入库即推进水位、标记已整理、不计失败，后台不调模型', async () => {
+      const s = freshStore();
+      const c = s.upsertConversation({
+        source: 'codex', externalId: 'triv-ai', ingestMethod: 'local', updatedAt: T9A_NOW - 10_000,
+        messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }],
+      });
+      let row = s.db.prepare('SELECT ai_kind, ai_msg_watermark, ai_organized_at, ai_fail_count, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'trivial');
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count));
+      assert.ok(row.ai_organized_at != null);
+      assert.equal(Number(row.ai_fail_count), 0);
+      const { org, requests } = makeOrg(s, chatReply);
+      await org.checkNow();
+      assert.equal(requests.length, 0, 'trivial 不调模型');
+      row = s.db.prepare('SELECT ai_msg_watermark, ai_fail_count, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count));
+      assert.equal(Number(row.ai_fail_count), 0);
+      s.close();
+    });
+
+    await t('2o 模型判 agent_task', '不写标题/摘要/事项/踩坑卡，只改 ai_kind 并推进水位，之后不再被捞出', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-agent', T9A_NOW - 3_600_000);
+      const before = s.getConversation(c.id, { limit: 1 });
+      const { org, requests } = makeOrg(s, {
+        conversationKind: 'agent_task', shortTitle: '不应写入', summary: '不应写入',
+        decisions: ['不应写入'], nextStep: '不应写入',
+        projectMatch: { action: 'new', newProjectName: '不应新建' },
+        pitfallCard: { title: '不应写卡', body: '不应写卡', tags: ['不该'] },
+      });
+      const r = await org.checkNow();
+      assert.equal(r, 1);
+      assert.equal(requests.length, 1);
+      const after = s.getConversation(c.id, { limit: 1 });
+      assert.equal(after.ai_kind, 'agent_task');
+      assert.equal(after.title, before.title, '不写标题');
+      assert.equal(after.summary, '', '不写摘要');
+      assert.equal(after.next_step, '', '不写下一步');
+      assert.equal(after.project_id, null, '不建事项');
+      assert.equal(s.listProjects().length, 0);
+      assert.equal(s.listMemories().length, 0, '不写踩坑卡');
+      assert.equal(Number(after.ai_msg_watermark), Number(after.message_count));
+      assert.equal(s.listAiOldCandidates({ watermark: T9A_NOW + 1, limit: 50 }).length, 0, '之后不再被捞出');
+      assert.equal(s.listAiIdleCandidates({ watermark: T9A_NOW - 2 * 3_600_000, idleBefore: T9A_NOW + 1, limit: 50 }).length, 0);
+      s.close();
+    });
+
+    await t('2o 锁定会话', '锁定会话忽略模型给的 agent_task，按 chat 原逻辑处理', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-locked', T9A_NOW - 3_600_000);
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(c.id);
+      const before = s.getConversation(c.id, { limit: 1 });
+      const { org } = makeOrg(s, {
+        conversationKind: 'agent_task', shortTitle: '不应改名', summary: '模型摘要',
+        decisions: ['结论'], nextStep: '下一步', projectMatch: { action: 'none' }, pitfallCard: null,
+      });
+      const r = await org.organizeConversation(c.id);
+      assert.ok(r);
+      const after = s.getConversation(c.id, { limit: 1 });
+      assert.equal(after.ai_kind, 'chat', '锁定会话不改判 agent_task');
+      assert.equal(after.title, before.title, 'title_locked 生效');
+      assert.equal(after.summary, '模型摘要', '其它 chat 字段照常写入');
+      assert.equal(after.next_step, '下一步');
+      s.close();
+    });
+
+    await t('2o 结果丢弃', '写入前会话已被清理 / 已进 skipped → 丢弃结果且不计失败', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-deleted', T9A_NOW - 3_600_000);
+      let bumps = 0;
+      const origBump = s.bumpAiFailCount.bind(s);
+      s.bumpAiFailCount = (id) => { bumps++; return origBump(id); };
+      const { org } = makeOrg(s, (store) => {
+        store.deleteConversation(c.id);
+        return chatReply;
+      });
+      assert.equal(await org.organizeConversation(c.id), null);
+      assert.equal(bumps, 0, '会话在请求期间被清理不计失败');
+
+      const c2 = mkChat(s, 'model-skipped', T9A_NOW - 3_600_000);
+      s._writeSkippedRow({ id: c2.id, source: 'claude-code', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const { org: org2 } = makeOrg(s, chatReply);
+      assert.equal(await org2.organizeConversation(c2.id), null);
+      assert.equal(bumps, 0, '会话在 skipped 中也不计失败');
+      s.close();
+    });
+
+    await t('2o 候选与自动归属', '_autoAssignConversations 只处理普通会话', () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '工作区事项', workspace: '/w/t9a' });
+      const ids = {};
+      for (const kind of ['chat', 'trivial', 'agent_task']) {
+        const c = mkChat(s, `assign-${kind}`, T9A_NOW - 10_000);
+        s.db.prepare('UPDATE conversations SET workspace = ?, ai_kind = ?, project_id = NULL, project_locked = 0 WHERE id = ?')
+          .run('/w/t9a', kind, c.id);
+        ids[kind] = c.id;
+      }
+      assert.equal(s._autoAssignConversations(), 1);
+      const rows = Object.fromEntries(s.db.prepare('SELECT id, project_id FROM conversations').all().map((r) => [r.id, r.project_id]));
+      assert.equal(rows[ids.chat], p.id);
+      assert.equal(rows[ids.trivial], null);
+      assert.equal(rows[ids.agent_task], null);
+      s.close();
+    });
+
+    await t('2o prompt/校验', 'buildOrganizePrompt 输出 conversationKind 与 4 个示例；isValidOrganizeResult 接受合法/缺省、拒绝非法', () => {
+      const prompt = buildOrganizePrompt([], '对话原文');
+      assert.match(prompt, /"conversationKind": "chat" \| "trivial" \| "agent_task"/);
+      assert.match(prompt, /真人自己写的结构化长需求、随后亲自讨论的，是 chat/);
+      for (const i of [1, 2, 3, 4]) assert.match(prompt, new RegExp(`agent_task 示例 ${i}（截前 60 字）：`));
+      assert.ok(prompt.includes('任务编号：T-004'));
+      assert.ok(prompt.includes('你是一位熟悉 Electron'));
+      const base = { summary: '摘要' };
+      assert.equal(isValidOrganizeResult(base), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'agent_task' }), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'Agent_Task' }), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'other' }), false);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 1 }), false);
+      assert.equal(normalizeConversationKind('trivial'), 'trivial');
+      assert.equal(normalizeConversationKind('unknown'), 'chat');
+      assert.equal(normalizeConversationKind(undefined), 'chat');
     });
   }
 
