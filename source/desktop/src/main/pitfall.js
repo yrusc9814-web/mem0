@@ -166,8 +166,10 @@ function normalizeCardTags(tags, { projectNames } = {}) {
   for (const tag of raw) {
     const key = normalizeTagKey(tag);
     if (!key || seen.has(key) || projectKeys.has(key)) continue;
-    // 同一主标签的别名（如主标签 Node.js 后仍写 npm）不再重复作为补充标签
-    if (normalizePrimaryTag(tag) === primary) continue;
+    // 同一主标签的别名（如主标签 Node.js 后仍写 npm）不再重复作为补充标签；
+    // 「其他」只是兜底主标签，作为补充标签没有信息量，也一并丢弃。
+    const tagPrimary = normalizePrimaryTag(tag);
+    if (tagPrimary === primary || tagPrimary === '其他') continue;
     seen.add(key);
     extras.push(tag);
     if (extras.length >= 2) break;

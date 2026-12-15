@@ -11,6 +11,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MEMORY_GROUPS, isGenericWorkspace } = require('./db');
 const { sourceRoots } = require('./paths');
+const {
+  PITFALL_PRIMARY_TAGS,
+  normalizeCardTags,
+  primaryTagOf,
+  scoreCandidate,
+  clipBody,
+} = require('./pitfall');
 
 /** 4 个内置快速预设（SPEC 3.1） */
 const AI_PRESETS = [
@@ -666,8 +673,8 @@ function buildOrganizePrompt(projects, transcript, workspace) {
     '  },',
     '  "pitfallCard": null | {',
     '    "title": string,',
-    '    "body": string,',
-    '    "tags": string[]',
+    '    "body": "现象：…\\n根因：…\\n解决：…",',
+    '    "tags": [string, ...]',
     '  }',
     '}',
     '字段说明：',
@@ -687,7 +694,11 @@ function buildOrganizePrompt(projects, transcript, workspace) {
     '- 同一宿主平台下彼此独立的插件/独立仓库、同一系统下互不相干的专项任务（如 C 盘清理与网络优化）可以 action="new"。',
     '- 列表中已存在更具体的专项事项时，优先归入语义最具体的那一项。',
     '- 只有与所有已有事项都无关、且需要多轮推进的长期工作才 action="new"；日常零散独立问答选 "none"。',
-    '- pitfallCard: null 或对象；对话包含明确故障现象/踩坑根因与有效修复结论时输出对象，body 简明写清「根因 → 修复方法」，tags 给 1~3 个短标签；普通对话输出 null。',
+    '- pitfallCard: null 或对象。只收「换个项目也用得上」的通用经验（工具、平台、环境、依赖、API 行为）。',
+    '  只和当前项目代码有关的 bug（某函数写错、某页面布局问题）不出卡，改写进 projectMatch.addedDecisions，一句话写清「现象 → 根因 → 解决」；没有关联事项就丢弃。',
+    '  普通对话输出 null。',
+    `  body 固定三段（缺一不可）：现象：…\\n根因：…\\n解决：…`,
+    `  tags[0] 必须从主标签枚举中选：${PITFALL_PRIMARY_TAGS.join(' / ')}；tags[1..2] 可自由补充；禁止用项目名、仓库名作标签。`,
     `当前对话所在目录：${cwd}`,
     `当前活跃推进事项：${JSON.stringify(projects)}`,
     '对话原文（已脱敏）：',
@@ -2181,7 +2192,23 @@ class AiOrganizer {
   }
 
   /**
+   * 写踩坑卡前可用的「项目名黑名单」：活跃 + 已结项事项都算，
+   * 防止模型把仓库名/事项名当标签写进库。
+   */
+  _pitfallProjectNames() {
+    try {
+      const all = typeof this.store.listProjects === 'function'
+        ? this.store.listProjects({ includeArchived: true })
+        : [];
+      return (Array.isArray(all) ? all : []).map((p) => p && p.name).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * 踩坑卡写入：分组硬编码为「踩坑与经验库」，绝不读取模型给出的 group/target 字段；
+   * 写库前用 normalizeCardTags 清洗（主标签枚举 + 去项目名 + 最多 3 个）。
    * 同名卡按标题合并（body 更新记 superseded，tags/sourceIds 去重并集）。
    */
   _applyPitfallCard(conv, card) {
@@ -2190,7 +2217,8 @@ class AiOrganizer {
     const { title, body } = pitfallCardFields(card);
     if (!title || !body) return null;
     const group = AI_PITFALL_GROUP;
-    const tags = normalizeStringList(card.tags).slice(0, 20);
+    const projectNames = this._pitfallProjectNames();
+    const tags = normalizeCardTags(card.tags, { projectNames });
     const existing = this.store.listMemories({ group }).find((m) => String(m.title || '').trim() === title);
     if (!existing) {
       return this.store.saveMemory({
@@ -2208,7 +2236,7 @@ class AiOrganizer {
       group,
       title,
       body: sameBody ? existing.body : body,
-      tags: dedupeStrings([...(existing.tags || []), ...tags]),
+      tags: normalizeCardTags([...(existing.tags || []), ...tags], { projectNames }),
       sourceIds: dedupeStrings([...(existing.sourceIds || []), conv.id]),
       originLabel: 'AI 自动沉淀',
       superseded: sameBody ? existing.superseded : existing.body,

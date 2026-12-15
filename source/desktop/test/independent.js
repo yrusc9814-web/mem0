@@ -7782,6 +7782,77 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // T9b-2. 入库门槛：只收通用经验；主标签枚举 + 项目名不作为标签
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, buildOrganizePrompt, AI_PITFALL_GROUP,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const { PITFALL_PRIMARY_TAGS } = require(path.join(ROOT, 'src/main/pitfall'));
+
+    await t('T9b-2 prompt', 'pitfallCard 说明：只收通用经验、项目专属 bug 改写 addedDecisions、body 三段、tags 枚举', () => {
+      const prompt = buildOrganizePrompt([], '用户：测试\n助手：测试');
+      assert.match(prompt, /换个项目也用得上/);
+      assert.match(prompt, /只和当前项目代码有关的 bug/);
+      assert.match(prompt, /不出卡/);
+      assert.match(prompt, /改写进 projectMatch\.addedDecisions/);
+      assert.match(prompt, /现象 → 根因 → 解决/);
+      assert.ok(prompt.includes('现象：…\\n根因：…\\n解决：…'), 'body 必须固定三段（JSON 示例里保留转义符）');
+      assert.match(prompt, /tags\[0\] 必须从主标签枚举中选/);
+      assert.match(prompt, /tags\[1\.\.2\] 可自由补充/);
+      assert.match(prompt, /禁止用项目名、仓库名作标签/);
+      for (const tag of PITFALL_PRIMARY_TAGS) {
+        assert.ok(prompt.includes(tag), `prompt 必须列出主标签：${tag}`);
+      }
+    });
+
+    await t('T9b-2 入库门槛', '项目专属 bug：pitfallCard=null 时不出卡，结论进对应事项 addedDecisions', () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '页面排版专项', decisions: ['已有结论'] });
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 't9b2-project-only', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '设置页按钮都挤在一起了，怎么修' }, { role: 'assistant', content: '那个列表容器少了 min-width，补上就好了' }],
+      });
+      const org = new AiOrganizer({ store: s });
+      const result = org._applyOrganization(conv, {
+        summary: '设置页按钮错位已修复',
+        projectMatch: {
+          action: 'existing',
+          projectId: proj.id,
+          addedDecisions: ['按钮错位 → 容器少 min-width → 补 min-width'],
+        },
+        pitfallCard: null,
+      }, 2);
+      assert.ok(result);
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 0, '只与当前项目代码有关的 bug 不得出卡');
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论', '按钮错位 → 容器少 min-width → 补 min-width']);
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).project_id, proj.id);
+      s.close();
+    });
+
+    await t('T9b-2 标签清洗', '非法主标签落库为「其他」；项目名标签被去掉；总数最多 3 个', () => {
+      const s = freshStore();
+      s.saveProject({ name: 'mem0 桌面端' });
+      const org = new AiOrganizer({ store: s });
+      const invalid = org._applyPitfallCard({ id: 'conv-invalid-tag' }, {
+        title: '非法主标签示例', body: '现象：a\n根因：b\n解决：c', tags: ['NoSuchTag'],
+      });
+      assert.equal(invalid.tags[0], '其他');
+
+      const cleaned = org._applyPitfallCard({ id: 'conv-project-tag' }, {
+        title: '项目名标签示例', body: '现象：a\n根因：b\n解决：c',
+        tags: ['SQLite', 'mem0 桌面端', 'Windows', 'Node.js', '多余标签'],
+      });
+      assert.deepEqual(cleaned.tags, ['SQLite', 'Windows', 'Node.js'], '项目名去掉、最多 3 个');
+      assert.ok(!cleaned.tags.some((t) => t.replace(/\s+/g, '').toLowerCase() === 'mem0桌面端'));
+      for (const group of ['个人与职业背景', '协作与沟通准则', '环境与工作流']) {
+        assert.equal(s.listMemories({ group }).length, 0, `${group} 必须 0 写入`);
+      }
+      s.close();
+    });
+  }
+
+  // =====================================================================
   // 6. 覆盖安装（NSIS：先结束旧版进程）
   // =====================================================================
   {
