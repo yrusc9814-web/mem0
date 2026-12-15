@@ -7806,7 +7806,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       }
     });
 
-    await t('T9b-2 入库门槛', '项目专属 bug：pitfallCard=null 时不出卡，结论进对应事项 addedDecisions', () => {
+    await t('T9b-2 入库门槛', '项目专属 bug：pitfallCard=null 时不出卡，结论进对应事项 addedDecisions', async () => {
       const s = freshStore();
       const proj = s.saveProject({ name: '页面排版专项', decisions: ['已有结论'] });
       const conv = s.upsertConversation({
@@ -7814,7 +7814,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         messages: [{ role: 'user', content: '设置页按钮都挤在一起了，怎么修' }, { role: 'assistant', content: '那个列表容器少了 min-width，补上就好了' }],
       });
       const org = new AiOrganizer({ store: s });
-      const result = org._applyOrganization(conv, {
+      const result = await org._applyOrganization(conv, {
         summary: '设置页按钮错位已修复',
         projectMatch: {
           action: 'existing',
@@ -7830,16 +7830,16 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.close();
     });
 
-    await t('T9b-2 标签清洗', '非法主标签落库为「其他」；项目名标签被去掉；总数最多 3 个', () => {
+    await t('T9b-2 标签清洗', '非法主标签落库为「其他」；项目名标签被去掉；总数最多 3 个', async () => {
       const s = freshStore();
       s.saveProject({ name: 'mem0 桌面端' });
       const org = new AiOrganizer({ store: s });
-      const invalid = org._applyPitfallCard({ id: 'conv-invalid-tag' }, {
+      const invalid = await org._applyPitfallCard({ id: 'conv-invalid-tag' }, {
         title: '非法主标签示例', body: '现象：a\n根因：b\n解决：c', tags: ['NoSuchTag'],
       });
       assert.equal(invalid.tags[0], '其他');
 
-      const cleaned = org._applyPitfallCard({ id: 'conv-project-tag' }, {
+      const cleaned = await org._applyPitfallCard({ id: 'conv-project-tag' }, {
         title: '项目名标签示例', body: '现象：a\n根因：b\n解决：c',
         tags: ['SQLite', 'mem0 桌面端', 'Windows', 'Node.js', '多余标签'],
       });
@@ -7849,6 +7849,195 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         assert.equal(s.listMemories({ group }).length, 0, `${group} 必须 0 写入`);
       }
       s.close();
+    });
+  }
+
+  // =====================================================================
+  // T9b-3. 两步相似合并：标题精确 → 候选打分 → 轻量模型合并
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, AI_PITFALL_GROUP, buildPitfallMergePrompt, PITFALL_MERGE_CANDIDATE_LIMIT,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+
+    const addPitCard = (s, over = {}) => s.saveMemory({
+      group: AI_PITFALL_GROUP,
+      title: 'Electron 打包白屏',
+      body: '现象：打包后白屏\n根因：loadFile 路径写死\n解决：改成 __dirname 相对路径，命令 electron-builder --win',
+      tags: ['Electron', '构建打包'],
+      sourceIds: ['old-conv'],
+      originLabel: 'AI 自动沉淀',
+      ...over,
+    });
+
+    await t('T9b-3 合并', '合法 mergeInto：更新原卡、标题保留旧卡、旧正文进 superseded、标签与来源并集', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      org.callChat = async () => JSON.stringify({
+        mergeInto: old.id,
+        mergedBody: '现象：打包后白屏\n根因：loadFile 路径写死，页面加载失败\n解决：改成 __dirname 相对路径；补充 loadFile 用 __dirname 并验证 electron-builder --win',
+        mergedTags: ['Windows'],
+      });
+      const merged = await org._applyPitfallCard({ id: 'new-conv-1' }, {
+        title: 'Electron 打包后页面空白',
+        body: '现象：白屏\n根因：路径问题\n解决：loadFile 用 __dirname',
+        tags: ['Electron'],
+      });
+      assert.ok(merged);
+      assert.equal(merged.id, old.id, '合并必须更新原卡而不是新建');
+      const pits = s.listMemories({ group: AI_PITFALL_GROUP });
+      assert.equal(pits.length, 1);
+      assert.equal(pits[0].title, 'Electron 打包白屏', '标题保留旧卡');
+      assert.match(pits[0].body, /loadFile 路径写死/, '旧正文具体细节仍在');
+      assert.match(pits[0].body, /electron-builder --win/, '旧命令仍在');
+      assert.match(pits[0].body, /补充 loadFile/, '新正文细节也进入合并结果');
+      assert.equal(pits[0].superseded, old.body, '旧 body 必须进 superseded');
+      assert.deepEqual(pits[0].tags, ['Electron', '构建打包', 'Windows'], '旧标签 ∪ mergedTags ∪ 新标签并清洗');
+      assert.deepEqual(pits[0].sourceIds, ['old-conv', 'new-conv-1'], '来源 id 并集');
+    });
+
+    await t('T9b-3 合并', '非法 mergeInto / 非 JSON / 空正文：一律新建，不丢当前结果', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      const replies = [
+        JSON.stringify({ mergeInto: 'not-in-candidates', mergedBody: 'x', mergedTags: [] }),
+        '这不是 JSON',
+        JSON.stringify({ mergeInto: '', mergedBody: 'x', mergedTags: [] }),
+      ];
+      let n = 0;
+      org.callChat = async () => replies[n++];
+      for (let i = 0; i < replies.length; i++) {
+        const r = await org._applyPitfallCard({ id: `new-conv-bad-${i}` }, {
+          title: `Electron 打包白屏 ${'变体'[i]}${i}`,
+          body: `现象：打包白屏 ${i}\n根因：路径 ${i}\n解决：用 __dirname ${i}`,
+          tags: ['Electron'],
+        });
+        assert.ok(r, `第 ${i + 1} 次非法返回也应新建成功`);
+      }
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 1 + replies.length, '全部新建，原卡不被覆盖');
+      assert.equal(n, 3, '有候选时每次都应尝试一次轻量合并调用');
+    });
+
+    await t('T9b-3 合并', '最高分 0：直接新建且不调模型（计数桩验证）', async () => {
+      const s = freshStore();
+      addPitCard(s, { title: 'Python pip 安装超时', body: '现象：安装超时\n根因：镜像源慢\n解决：换清华源', tags: ['Python'] });
+      const org = new AiOrganizer({ store: s });
+      let calls = 0;
+      org.callChat = async () => { calls++; return JSON.stringify({ mergeInto: null }); };
+      const r = await org._applyPitfallCard({ id: 'new-conv-zero' }, {
+        title: 'Electron 窗口透明失效', body: '现象：透明失效\n根因：vibrancy 配置\n解决：改用 backgroundMaterial', tags: ['Electron'],
+      });
+      assert.ok(r);
+      assert.equal(calls, 0, '最高分 0 时绝不调模型');
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 2);
+    });
+
+    await t('T9b-3 合并', '第二步抛错：新建成功且 organizeConversation 整体成功，不计整理失败', async () => {
+      const s = freshStore();
+      addPitCard(s);
+      const base = 1_700_000_950_000;
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 't9b3-throw', ingestMethod: 'local',
+        createdAt: base - 1000, updatedAt: base,
+        messages: [{ role: 'user', content: 'Electron 打包后白屏怎么排查' }, { role: 'assistant', content: 'loadFile 路径改成 __dirname 就行' }],
+      });
+      const org = new AiOrganizer({ store: s, now: () => base + 1000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'm', apiKey: 'test-key-1234567890' });
+      let calls = 0;
+      org.callChat = async () => {
+        calls++;
+        if (calls === 1) {
+          return JSON.stringify({
+            summary: 'Electron 打包白屏已定位',
+            projectMatch: { action: 'none' },
+            pitfallCard: { title: 'Electron 打包后白屏排查', body: '现象：白屏\n根因：loadFile 路径\n解决：改用 __dirname', tags: ['Electron'] },
+          });
+        }
+        throw new Error('merge call boom');
+      };
+      const r = await org.organizeConversation(conv.id);
+      assert.ok(r, '第二步失败不得让本次整理失败');
+      assert.ok(r.pitfallCardId, '应回退为新建卡片');
+      assert.equal(calls, 2, '先整理调用，再一次合并调用');
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 2);
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).ai_organized_at, base + 1000, '水位与整理时间照常推进');
+      assert.equal(Number(s.getConversation(conv.id, { limit: 1 }).ai_fail_count), 0, '不计整理失败');
+      assert.equal(org._lastFailTransient, false);
+    });
+
+    await t('T9b-3 合并', 'mergedBody 过短：退回「旧 body + 补充 + 新 body」', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      org.callChat = async () => JSON.stringify({ mergeInto: old.id, mergedBody: '太短', mergedTags: [] });
+      const newBody = '现象：白屏\n根因：路径\n解决：__dirname';
+      const merged = await org._applyPitfallCard({ id: 'new-conv-short' }, {
+        title: 'Electron 打包白屏问题', body: newBody, tags: ['Electron'],
+      });
+      assert.equal(merged.body, `${old.body}\n\n补充：${newBody}`, '低于 max(旧,新) 50% 时按拼接兜底');
+      assert.equal(merged.superseded, old.body);
+    });
+
+    await t('T9b-3 候选', '候选正文传完整正文的 1500 字截断版（头 700 + 尾 700），不是前 300 字', async () => {
+      const s = freshStore();
+      const head = 'HEAD_SHOULD_APPEAR' + 'h'.repeat(700);
+      const middle = 'MIDDLE_SHOULD_NOT_APPEAR'.repeat(10);
+      const tail = 't'.repeat(700) + 'TAIL_SHOULD_APPEAR';
+      const oldBody = head + middle + tail;
+      assert.ok(oldBody.length > 1500);
+      addPitCard(s, { body: oldBody });
+      const org = new AiOrganizer({ store: s });
+      let prompt = '';
+      org.callChat = async (messages) => {
+        prompt = messages[1].content;
+        return JSON.stringify({ mergeInto: null });
+      };
+      await org._applyPitfallCard({ id: 'new-conv-clip' }, {
+        title: 'Electron 打包白屏 排查', body: '现象：x\n根因：y\n解决：z', tags: ['Electron'],
+      });
+      assert.ok(prompt.includes('HEAD_SHOULD_APPEAR'), '候选头 700 字应送入');
+      assert.ok(prompt.includes('TAIL_SHOULD_APPEAR'), '候选尾 700 字应送入');
+      assert.ok(!prompt.includes('MIDDLE_SHOULD_NOT_APPEAR'), '中间超长部分应被截掉');
+      assert.ok(prompt.includes('"mergeInto"'), 'prompt 必须声明返回结构');
+      assert.match(prompt, /同一个问题、同一根因/);
+    });
+
+    await t('T9b-3 标题精确', '标题 trim 后完全相同：沿用原合并逻辑且不调模型', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      let calls = 0;
+      org.callChat = async () => { calls++; return '{}'; };
+      const r = await org._applyPitfallCard({ id: 'new-conv-same' }, {
+        title: '  Electron 打包白屏  ', body: '现象：新\n根因：新\n解决：新', tags: ['Electron'],
+      });
+      assert.equal(calls, 0, '标题精确命中不调模型');
+      assert.equal(r.id, old.id);
+      assert.match(r.superseded, /loadFile 路径写死/, '正文变化时旧正文进 superseded');
+      assert.deepEqual(r.sourceIds, ['old-conv', 'new-conv-same']);
+    });
+
+    await t('T9b-3 候选', '候选最多 15 张、只保留得分 >0，按分数倒序', async () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      for (let i = 0; i < 20; i++) {
+        addPitCard(s, {
+          title: `Electron 打包白屏 变体 ${i}`,
+          body: `现象：白屏 ${i}\n根因：路径 ${i}\n解决：__dirname ${i}`,
+          tags: ['Electron'],
+          sourceIds: [],
+        });
+      }
+      // 一张完全无关的卡永远不进候选
+      addPitCard(s, { title: 'Python pip 安装超时', body: '现象：超时\n根因：源慢\n解决：换源', tags: ['Python'] });
+      const candidates = org._pitfallMergeCandidates({ title: 'Electron 打包白屏 新', body: '', tags: ['Electron'] });
+      assert.equal(candidates.length, PITFALL_MERGE_CANDIDATE_LIMIT);
+      assert.equal(PITFALL_MERGE_CANDIDATE_LIMIT, 15);
+      assert.ok(candidates.every((m) => m.tags.includes('Electron')));
+      const prompt = buildPitfallMergePrompt({ title: '新', body: '', tags: [] }, candidates);
+      assert.ok(prompt.includes(candidates[0].id));
     });
   }
 

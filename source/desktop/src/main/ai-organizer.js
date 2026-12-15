@@ -62,6 +62,8 @@ const NEW_PROJECT_TARGET = '__new_project__';
 const AI_PITFALL_GROUP = '踩坑与经验库';
 /** 主动整理旧对话的默认批大小 */
 const DEFAULT_OLD_BATCH = 20;
+/** T9b-3：相似合并最多送审的候选卡片数 */
+const PITFALL_MERGE_CANDIDATE_LIMIT = 15;
 /** 后台每轮自动整理旧对话的默认上限（没有新会话待整理时才跑） */
 const AUTO_OLD_PER_TICK = 5;
 
@@ -703,6 +705,32 @@ function buildOrganizePrompt(projects, transcript, workspace) {
     `当前活跃推进事项：${JSON.stringify(projects)}`,
     '对话原文（已脱敏）：',
     String(transcript == null ? '' : transcript),
+  ].join('\n');
+}
+
+/**
+ * T9b-3：构造「新踩坑卡是否与已有候选合并」的轻量 Prompt。
+ * 新卡与候选都只给 title + clipBody(body, 1500) + tags；候选正文传完整正文的截断版
+ * （头 700 + 尾 700），不是旧实现的前 300 字。
+ */
+function buildPitfallMergePrompt(newCard, candidates) {
+  const card = newCard || {};
+  const list = (Array.isArray(candidates) ? candidates : []).map((m) => ({
+    id: m.id,
+    title: String(m.title || ''),
+    body: clipBody(m.body, 1500),
+    tags: Array.isArray(m.tags) ? m.tags : [],
+  }));
+  return [
+    '你是踩坑与经验库的合并助手。请判断新卡片是否可以并入某个已有候选卡片，只输出一个 JSON 对象。',
+    '只有新卡与候选讲的是同一个问题、同一根因时才允许合并；只是同一平台/同一工具但问题不同，必须返回 null。',
+    'JSON 结构：{"mergeInto": "<候选id>" | null, "mergedBody": "...", "mergedTags": [...]}',
+    '合并后正文必须保持「现象：…\\n根因：…\\n解决：…」三段，并保留双方所有具体细节（命令、版本号、报错原文），不得丢失任何一方信息。',
+    'newTags 给合并后的标签（主标签仍放第 0 位）；不合并时 mergedBody 可为空、mergedTags 可为空数组。',
+    '新卡片：',
+    JSON.stringify({ title: String(card.title || ''), body: clipBody(card.body, 1500), tags: Array.isArray(card.tags) ? card.tags : [] }),
+    '候选卡片：',
+    JSON.stringify(list),
   ].join('\n');
 }
 
@@ -1993,7 +2021,7 @@ class AiOrganizer {
       if (skipped && (skipped.reason === 'auto_ingest' || skipped.reason === 'manual_clean')) return null;
       if (!this.store.getConversation(id, { fromSeq: 0, limit: 1 })) return null;
       // 水位用本次实际送审的消息条数，请求飞行期间新入库的消息留给下一轮
-      const result = this._applyOrganization(conv, data, messages.length);
+      const result = await this._applyOrganization(conv, data, messages.length);
       if (result) this._refreshUnorganizedCount();
       return result;
     } catch (e) {
@@ -2013,7 +2041,7 @@ class AiOrganizer {
   }
 
   /** 按 SPEC 3.6 严格写入：标题/事项锁保护 + 仅踩坑分组 + 推进事项合并。 */
-  _applyOrganization(conv, data, sentCount) {
+  async _applyOrganization(conv, data, sentCount) {
     const fresh = this.store.getConversation(conv.id, { fromSeq: 0, limit: 1 });
     if (!fresh) return null;
     // T9a-4：写入前再查一次，会话已被清理 / 跳过则丢弃本次结果（不计失败）
@@ -2088,7 +2116,7 @@ class AiOrganizer {
     if (Number(fresh.project_locked) === 0) projectId = this._applyProjectMatch(data.projectMatch, fresh);
     if (projectId !== undefined) patch.projectId = projectId;
 
-    const pitfall = this._applyPitfallCard(fresh, data.pitfallCard);
+    const pitfall = await this._applyPitfallCard(fresh, data.pitfallCard);
 
     patch.aiOrganizedAt = organizedAt;
     patch.aiMsgWatermark = watermark;
@@ -2206,12 +2234,89 @@ class AiOrganizer {
     }
   }
 
+  /** 新建踩坑卡（统一走标签清洗与来源记录）。 */
+  _createPitfallCard(conv, { title, body, tags }) {
+    return this.store.saveMemory({
+      group: AI_PITFALL_GROUP,
+      title,
+      body,
+      tags,
+      sourceIds: [conv.id],
+      originLabel: 'AI 自动沉淀',
+    });
+  }
+
   /**
-   * 踩坑卡写入：分组硬编码为「踩坑与经验库」，绝不读取模型给出的 group/target 字段；
-   * 写库前用 normalizeCardTags 清洗（主标签枚举 + 去项目名 + 最多 3 个）。
-   * 同名卡按标题合并（body 更新记 superseded，tags/sourceIds 去重并集）。
+   * 按 scoreCandidate 给现有踩坑卡打分，只留 >0 的前 15 张。
+   * 最高分为 0 时返回空数组，调用方据此直接新建、不调模型。
    */
-  _applyPitfallCard(conv, card) {
+  _pitfallMergeCandidates(card) {
+    const all = this.store.listMemories({ group: AI_PITFALL_GROUP });
+    return all
+      .map((m) => ({ card: m, score: scoreCandidate(card, m) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => (b.score - a.score) || ((Number(b.card.updatedAt) || 0) - (Number(a.card.updatedAt) || 0)))
+      .slice(0, PITFALL_MERGE_CANDIDATE_LIMIT)
+      .map((x) => x.card);
+  }
+
+  /**
+   * T9b-3 第二步：一次轻量合并调用。
+   * 返回合并后的卡片；任何失败（无候选 / 网络 / 超时 / JSON 解析失败 / 非法 id）返回 null，
+   * 由调用方直接新建——不计整理失败，也不影响本次会话整理结果。
+   */
+  async _mergePitfallCardWithAI(conv, card, { title, body, tags, projectNames }) {
+    try {
+      const candidates = this._pitfallMergeCandidates({ title, body, tags });
+      if (!candidates.length) return null;
+      const text = await this.callChat([
+        { role: 'system', content: '你只返回严格 JSON，不返回任何解释或代码围栏。' },
+        { role: 'user', content: buildPitfallMergePrompt({ title, body, tags }, candidates) },
+      ]);
+      const data = parseLLMJson(text);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+      const mergeInto = nonEmptyString(data.mergeInto);
+      if (!mergeInto) return null;
+      const target = candidates.find((m) => m.id === mergeInto);
+      if (!target) return null;
+      // 候选可能在请求飞行期间被删除：目标不存在时按新建处理
+      if (typeof this.store.getMemory === 'function' && !this.store.getMemory(target.id)) return null;
+
+      const oldBody = String(target.body == null ? '' : target.body);
+      const threshold = Math.max(oldBody.length, body.length) * 0.5;
+      let mergedBody = typeof data.mergedBody === 'string' ? data.mergedBody.trim() : '';
+      if (!mergedBody || mergedBody.length < threshold) {
+        mergedBody = oldBody ? `${oldBody}\n\n补充：${body}` : body;
+      }
+      const modelTags = Array.isArray(data.mergedTags)
+        ? data.mergedTags.filter((t) => typeof t === 'string')
+        : [];
+      return this.store.saveMemory({
+        id: target.id,
+        group: AI_PITFALL_GROUP,
+        // 标题保留旧卡：用户手动编辑过的标题绝不被模型改掉
+        title: target.title,
+        body: mergedBody,
+        tags: normalizeCardTags([...(target.tags || []), ...modelTags, ...tags], { projectNames }),
+        sourceIds: dedupeStrings([...(target.sourceIds || []), conv.id]),
+        originLabel: 'AI 自动沉淀',
+        superseded: oldBody,
+      });
+    } catch {
+      // 第二步任何失败都不算整理失败：直接走新建分支
+      return null;
+    }
+  }
+
+  /**
+   * 踩坑卡写入（T9b-3 两步合并）：
+   *   1. 标题完全相同（trim 后）→ 沿用原来的合并且不调模型；
+   *   2. 否则按 scoreCandidate 取 >0 的前 15 张候选，最高分 0 直接新建、不调模型；
+   *   3. 有候选才发一次轻量合并调用；非法返回 / 失败一律新建。
+   * 分组硬编码为「踩坑与经验库」，绝不读取模型给出的 group/target 字段；
+   * 写库前用 normalizeCardTags 清洗（主标签枚举 + 去项目名 + 最多 3 个）。
+   */
+  async _applyPitfallCard(conv, card) {
     if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
     // 兼容模型返回的多种字段名：正文/标题任一为空即视为无效卡
     const { title, body } = pitfallCardFields(card);
@@ -2220,27 +2325,22 @@ class AiOrganizer {
     const projectNames = this._pitfallProjectNames();
     const tags = normalizeCardTags(card.tags, { projectNames });
     const existing = this.store.listMemories({ group }).find((m) => String(m.title || '').trim() === title);
-    if (!existing) {
+    if (existing) {
+      const sameBody = existing.body === body;
       return this.store.saveMemory({
+        id: existing.id,
         group,
         title,
-        body,
-        tags,
-        sourceIds: [conv.id],
+        body: sameBody ? existing.body : body,
+        tags: normalizeCardTags([...(existing.tags || []), ...tags], { projectNames }),
+        sourceIds: dedupeStrings([...(existing.sourceIds || []), conv.id]),
         originLabel: 'AI 自动沉淀',
+        superseded: sameBody ? existing.superseded : existing.body,
       });
     }
-    const sameBody = existing.body === body;
-    return this.store.saveMemory({
-      id: existing.id,
-      group,
-      title,
-      body: sameBody ? existing.body : body,
-      tags: normalizeCardTags([...(existing.tags || []), ...tags], { projectNames }),
-      sourceIds: dedupeStrings([...(existing.sourceIds || []), conv.id]),
-      originLabel: 'AI 自动沉淀',
-      superseded: sameBody ? existing.superseded : existing.body,
-    });
+    const merged = await this._mergePitfallCardWithAI(conv, card, { title, body, tags, projectNames });
+    if (merged) return merged;
+    return this._createPitfallCard(conv, { title, body, tags });
   }
 
   /**
@@ -2339,6 +2439,7 @@ module.exports = {
   AI_PITFALL_GROUP,
   DEFAULT_OLD_BATCH,
   AUTO_OLD_PER_TICK,
+  PITFALL_MERGE_CANDIDATE_LIMIT,
   DEFAULT_TIMEOUT_MS,
   REASONING_TIMEOUT_MS,
   HEAD_KEEP,
@@ -2347,6 +2448,7 @@ module.exports = {
   normalizeApiMode,
   normalizeReasoningEffort,
   buildOrganizePrompt,
+  buildPitfallMergePrompt,
   buildEndpoint,
   buildModelsUrl,
   normalizeOrigin,
