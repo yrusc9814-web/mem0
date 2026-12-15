@@ -455,6 +455,68 @@ function registerIpc() {
       return { ok: false, error: String(e.message || e), state: fullState() };
     }
   }));
+  // T9b-5：整理旧踩坑库（备份 → 分桶草稿 → 逐批预览应用 → 从备份恢复）
+  ipcMain.handle('startPitfallCleanup', guard(async () => {
+    const result = await aiOrganizer.startPitfallCleanup({ background: true });
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('pausePitfallCleanup', guard(() => {
+    const preview = aiOrganizer.pausePitfallCleanup();
+    const state = fullState();
+    push('changed', state);
+    return { ...preview, state };
+  }));
+  ipcMain.handle('resumePitfallCleanup', guard(async () => {
+    const result = await aiOrganizer.resumePitfallCleanup({ background: true });
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('pitfallCleanupState', guard(() => aiOrganizer.getPitfallCleanupPreview()));
+  ipcMain.handle('applyPitfallCleanupBatch', guard((batchId) => {
+    const result = aiOrganizer.applyPitfallCleanupBatch(String(batchId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('discardPitfallCleanupBatch', guard((batchId) => {
+    const result = aiOrganizer.discardPitfallCleanupBatch(String(batchId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('applyAllPitfallCleanup', guard((runId) => {
+    const result = aiOrganizer.applyAllPitfallCleanup(String(runId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('listPitfallBackups', guard(() => aiOrganizer.listPitfallBackups()));
+  ipcMain.handle('restorePitfallBackup', guard(async () => {
+    const picked = await showOpen({
+      title: '从备份恢复踩坑库',
+      defaultPath: path.join(dataDir(), 'backups'),
+      properties: ['openFile'],
+      filters: [{ name: '踩坑库备份', extensions: ['json'] }],
+    });
+    if (!picked || picked.canceled || !picked.filePaths || !picked.filePaths[0]) {
+      return { ok: false, canceled: true, state: fullState() };
+    }
+    if (!/^pitfall-.*\.json$/.test(path.basename(picked.filePaths[0]))) {
+      return { ok: false, error: '请选择 backups 目录下的 pitfall-*.json 备份', state: fullState() };
+    }
+    try {
+      const result = aiOrganizer.restorePitfallBackup(picked.filePaths[0]);
+      const state = fullState();
+      push('changed', state);
+      return { ...result, state };
+    } catch (e) {
+      return { ok: false, error: `恢复失败：${String(e.message || e)}`, state: fullState() };
+    }
+  }));
+
   ipcMain.handle('delete', guard(async (id) => {
     const { response } = await showBox({ type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1, message: '从 mem0 删除这个会话？', detail: '只删除本地备份，不影响原平台。若原会话之后有新消息，会被重新备份。' });
     if (response !== 0) return false;

@@ -148,6 +148,39 @@
 .pitfall-group-cnt { font-size: 11.5px; color: var(--muted); background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); padding: 0 7px; border-radius: 99px; white-space: nowrap; flex-shrink: 0; }
 .pitfall-expand { justify-self: start; margin-left: 4px; }
 
+/* 踩坑与经验库：整理旧库面板（备份 / 逐批预览 / 应用丢弃） */
+.pitfall-cleanup-panel { display: grid; gap: 12px; background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); border-radius: 14px; padding: 14px 16px; margin-bottom: 18px; }
+.pc-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pc-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.pc-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.pc-acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pc-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.pc-restore-note { color: var(--faint); }
+.pc-error { font-size: 12px; color: var(--text2); line-height: 1.5; }
+.pc-note { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.pc-empty { padding: 22px 8px; }
+.pc-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; border-top: .5px solid var(--hair); }
+.pc-hint { font-size: 11.5px; color: var(--faint); }
+.pitfall-batch { display: grid; gap: 8px; border-radius: 10px; background: var(--surface2); box-shadow: inset 0 0 0 .5px var(--hair); padding: 10px 12px; }
+.pb-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pb-bucket { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.pb-count { font-size: 11px; color: var(--muted); }
+.pb-status { margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.pb-status.applied { color: var(--accent); }
+.pb-status.discarded { color: var(--faint); }
+.pb-toggle { justify-self: start; }
+.pb-merge, .pb-project, .pb-delete { display: grid; gap: 3px; padding-left: 2px; }
+.pb-merge-item, .pb-row { font-size: 12px; color: var(--text2); line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
+.pb-before { color: var(--muted); }
+.pb-after { color: var(--text); font-weight: 500; }
+.pb-arrow { color: var(--faint); }
+.pb-sec { font-size: 11px; color: var(--muted); font-weight: 600; }
+.pb-conflicts { font-size: 11px; color: var(--muted); }
+.pb-foot { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
+@media (max-width: 720px) {
+  .pc-meta { flex-direction: column; align-items: flex-start; gap: 2px; }
+}
+
 /* 常驻模块：独立主题段落卡（.topic-card） */
 .topic-list { display: grid; gap: 12px; }
 .topic-card { background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); border-radius: 14px; padding: 16px 18px; transition: box-shadow .18s; }

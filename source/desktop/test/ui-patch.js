@@ -401,7 +401,8 @@ function runAppRenderer() {
   doc.createDocumentFragment = () => new El('#fragment');
   doc.addEventListener = () => {};
 
-  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], restoreSkipped: [], previewCleanup: 0 };
+  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], restoreSkipped: [], previewCleanup: 0,
+    pitfallStart: 0, pitfallPause: 0, pitfallResume: 0, pitfallApply: [], pitfallDiscard: [], pitfallApplyAll: [], pitfallState: 0, pitfallRestore: 0 };
   let stateImpl = () => new Promise(() => {}); // 默认不 resolve：模块加载时的 renderAll 不跑
   const mem0 = {
     state: () => stateImpl(), list: async () => [], search: async () => [], read: async () => null,
@@ -433,6 +434,16 @@ function runAppRenderer() {
     cleanupAgentTasks: async (ids) => { calls.cleanupAgentTasks.push(ids.slice()); return { deleted: ids.length, backupFile: 'agent-tasks-test.json', state: await stateImpl() }; },
     listSkippedConversations: async (opts = {}) => { calls.skippedList.push(opts); return { items: [], total: 0 }; },
     restoreSkippedConversation: async (id) => { calls.restoreSkipped.push(id); return { restored: 'rescan', state: await stateImpl() }; },
+    // T9b-5：整理旧踩坑库桩（测试按需替换）
+    startPitfallCleanup: async () => { calls.pitfallStart++; return { ok: true, status: 'idle', drafts: [], counts: {}, notes: [] }; },
+    pausePitfallCleanup: async () => { calls.pitfallPause++; return { status: 'paused', drafts: [], counts: {}, notes: [] }; },
+    resumePitfallCleanup: async () => { calls.pitfallResume++; return { status: 'running', drafts: [], counts: {}, notes: [] }; },
+    pitfallCleanupState: async () => { calls.pitfallState++; return { status: 'idle', drafts: [], counts: {}, notes: [] }; },
+    applyPitfallCleanupBatch: async (id) => { calls.pitfallApply.push(id); return { ok: true, preview: { status: 'preview', drafts: [] } }; },
+    discardPitfallCleanupBatch: async (id) => { calls.pitfallDiscard.push(id); return { ok: true, preview: { status: 'preview', drafts: [] } }; },
+    applyAllPitfallCleanup: async (runId) => { calls.pitfallApplyAll.push(runId); return { ok: true, applied: 0, preview: { status: 'preview', drafts: [] } }; },
+    listPitfallBackups: async () => [],
+    restorePitfallBackup: async () => { calls.pitfallRestore++; return { ok: false, canceled: true }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
   };
   const storage = new Map();
@@ -3055,6 +3066,121 @@ const W = PANEL_WIDTH + INSET * 2;
     await tick2();
   });
 
+  // ======================================================================
+  section('10i T9b-5：踩坑库「整理踩坑库」面板 / 预览 / 逐批应用丢弃 / 备份恢复');
+  const pcDraft = (status = 'ready') => ({
+    batchId: 'run-1-b1', bucket: 'Windows', status, cardCount: 4, createdAt: 1_700_000_000_000,
+    merge: [{ keepId: 'w1', keepTitle: '保留卡', mergeIds: ['w2'], mergeTitles: ['并入卡'], mergedBody: '合并正文', newTags: ['SQLite'] }],
+    toProject: [{ id: 'w3', title: '移入卡', projectId: 'p1', projectName: '目标项目甲', decision: '现象 → 根因 → 解决' }],
+    delete: [{ id: 'w4', title: '删除卡' }],
+    conflicts: [{ id: 'ghost', from: 'delete', reason: 'id-not-in-batch' }],
+  });
+  const pcPreview = (over = {}) => ({
+    ok: true, status: 'preview', runId: 'run-1', cardCount: 4, backupFile: '/tmp/backups/pitfall-2026.json',
+    batchTotal: 1, processed: 1, buckets: [{ bucket: 'Windows', count: 4 }], notes: [],
+    counts: { ready: 1, applied: 0, discarded: 0 }, drafts: [pcDraft()], ...over,
+  });
+  const pcPanel = () => A.byClass(A.el('mem-track'), 'pitfall-cleanup-panel')[0] || null;
+  const pcAllButtons = () => {
+    const root = pcPanel() || A.ctx.document.createElement('div');
+    return A.byClass(root, 'btn').concat(A.byClass(root, 'quiet-btn'));
+  };
+  const pcButton = (label) => pcAllButtons().find((b) => A.text(b).trim() === label);
+
+  await test('踩坑库顶部「整理踩坑库」：开始后显示备份信息、桶、合并/移入事项/删除预览与冲突提示', async () => {
+    await openPitfall();
+    A.calls.pitfallStart = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => {
+      A.calls.pitfallStart++;
+      return { ...pcPreview(), state: baseState({ memories: t9b4Memories }) };
+    };
+    const start = A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库');
+    assert.ok(start, '踩坑库顶部应有整理踩坑库按钮（btn sm）');
+    await start.click();
+    await tick2();
+    assert.equal(A.calls.pitfallStart, 1);
+    const panel = pcPanel();
+    assert.ok(panel, '应出现整理面板');
+    const txt = A.text(panel);
+    for (const part of ['整理踩坑库', 'Windows', '合并 1 组', '移入事项 1 张', '目标项目甲', '删除 1 张', '删除卡', '已备份 4 张卡', 'pitfall-2026.json', '非法/冲突']) {
+      assert.ok(txt.includes(part), `预览缺少：${part}`);
+    }
+    assert.ok(txt.includes('已移入事项的结论不会自动撤回'), '必须说明恢复/移入事项的边界');
+    const toggle = A.byClass(panel, 'pb-toggle')[0];
+    await toggle.click();
+    await tick2();
+    const txt2 = A.text(pcPanel());
+    assert.ok(txt2.includes('并入卡'), '展开后应看到被并入卡标题');
+    assert.ok(txt2.includes('→'), '应显示合并前标题 → 合并后标题');
+    assert.ok(txt2.includes('保留卡'));
+    assertNoBadText('踩坑库整理面板');
+  });
+
+  await test('逐批「应用这一批」调用 IPC；应用后状态变已应用且不再显示操作按钮', async () => {
+    await openPitfall();
+    A.calls.pitfallApply = [];
+    A.calls.pitfallStart = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => ({ ...pcPreview(), state: baseState({ memories: t9b4Memories }) });
+    await A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库').click();
+    await tick2();
+    A.ctx.mem0.applyPitfallCleanupBatch = async (id) => {
+      A.calls.pitfallApply.push(id);
+      return {
+        ok: true,
+        preview: pcPreview({ drafts: [pcDraft('applied')], counts: { ready: 0, applied: 1, discarded: 0 } }),
+        state: baseState({ memories: t9b4Memories }),
+      };
+    };
+    const apply = pcButton('应用这一批');
+    assert.ok(apply, '待应用批次应有「应用这一批」');
+    await apply.click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallApply, ['run-1-b1']);
+    const panel = pcPanel();
+    assert.ok(A.text(panel).includes('已应用'));
+    assert.equal(pcButton('应用这一批'), undefined, '已应用批次不再显示应用按钮');
+  });
+
+  await test('「丢弃」调用 IPC；「全部应用」传当前 runId；「从备份恢复」调恢复 IPC 且取消不报错', async () => {
+    await openPitfall();
+    A.calls.pitfallDiscard = [];
+    A.calls.pitfallApplyAll = [];
+    A.calls.pitfallRestore = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => ({
+      ...pcPreview({ counts: { ready: 2, applied: 0, discarded: 0 } }),
+      state: baseState({ memories: t9b4Memories }),
+    });
+    await A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库').click();
+    await tick2();
+    A.ctx.mem0.discardPitfallCleanupBatch = async (id) => {
+      A.calls.pitfallDiscard.push(id);
+      return { ok: true, preview: pcPreview({ drafts: [pcDraft('discarded')], counts: { ready: 1, applied: 0, discarded: 1 } }), state: baseState({ memories: t9b4Memories }) };
+    };
+    await pcButton('丢弃').click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallDiscard, ['run-1-b1']);
+    assert.ok(A.text(pcPanel()).includes('已丢弃'));
+
+    A.ctx.mem0.applyAllPitfallCleanup = async (runId) => {
+      A.calls.pitfallApplyAll.push(runId);
+      return { ok: true, applied: 2, preview: pcPreview({ status: 'done', drafts: [pcDraft('applied')], counts: { ready: 0, applied: 1, discarded: 0 } }), state: baseState({ memories: t9b4Memories }) };
+    };
+    await pcButton('全部应用').click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallApplyAll, ['run-1']);
+
+    for (const t of A.byClass(A.ctx.document.body, 'toast')) t.remove();
+    A.ctx.mem0.restorePitfallBackup = async () => {
+      A.calls.pitfallRestore++;
+      return { ok: false, canceled: true };
+    };
+    await pcButton('从备份恢复').click();
+    await tick2();
+    assert.equal(A.calls.pitfallRestore, 1);
+    assert.equal(A.byClass(A.ctx.document.body, 'toast').filter((n) => A.text(n).includes('恢复失败')).length, 0, '取消恢复不报错');
+  });
+
+  section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');
   const ipcMethods = [
@@ -3066,6 +3192,11 @@ const W = PANEL_WIDTH + INSET * 2;
     ['setSkipAgentLogs', 'setSkipAgentLogs'], ['conversationKindCounts', 'conversationKindCounts'], ['previewAgentTaskCleanup', 'previewAgentTaskCleanup'],
     ['cleanupAgentTasks', 'cleanupAgentTasks'], ['listSkippedConversations', 'listSkippedConversations'], ['restoreSkippedConversation', 'restoreSkippedConversation'],
     ['exportMemoryPack', 'exportMemoryPack'], ['importMemoryPack', 'importMemoryPack'],
+    ['startPitfallCleanup', 'startPitfallCleanup'], ['pausePitfallCleanup', 'pausePitfallCleanup'],
+    ['resumePitfallCleanup', 'resumePitfallCleanup'], ['pitfallCleanupState', 'pitfallCleanupState'],
+    ['applyPitfallCleanupBatch', 'applyPitfallCleanupBatch'], ['discardPitfallCleanupBatch', 'discardPitfallCleanupBatch'],
+    ['applyAllPitfallCleanup', 'applyAllPitfallCleanup'], ['listPitfallBackups', 'listPitfallBackups'],
+    ['restorePitfallBackup', 'restorePitfallBackup'],
   ];
   await test('preload 在 window.mem0 下暴露全部 v4 方法', () => {
     for (const [method] of ipcMethods) {

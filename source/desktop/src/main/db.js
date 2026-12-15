@@ -57,6 +57,8 @@ class Store {
     this.ensureColumn('conversations', 'ai_kind', "TEXT NOT NULL DEFAULT 'chat'");
     this.ensureSkippedTables();
     this.ensureMcpTables();
+    // T9b-5：踩坑库整理草稿表（幂等创建，不推进 SCHEMA_VERSION）
+    this.ensurePitfallCleanupTables();
   }
 
   /**
@@ -102,6 +104,26 @@ class Store {
         day   TEXT PRIMARY KEY,
         count INTEGER NOT NULL DEFAULT 0
       );
+    `);
+  }
+
+  /**
+   * T9b-5：踩坑库整理草稿表。
+   * 选择新表而非 kv：每批一条、状态/载荷/卡片快照都能独立查询与逐批应用，
+   * 645 张卡约 17 个批次，kv 单键会反复整串读写且难以按批更新。
+   */
+  ensurePitfallCleanupTables() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pitfall_cleanup_drafts (
+        batch_id      TEXT PRIMARY KEY,
+        run_id        TEXT NOT NULL,
+        bucket        TEXT NOT NULL,
+        payload_json  TEXT NOT NULL DEFAULT '{}',
+        card_ids_json TEXT NOT NULL DEFAULT '[]',
+        status        TEXT NOT NULL DEFAULT 'ready',
+        created_at    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pitfall_drafts_run ON pitfall_cleanup_drafts(run_id, created_at ASC);
     `);
   }
 
@@ -1401,6 +1423,259 @@ class Store {
     });
   }
 
+  // ---------- T9b-5：踩坑库整理草稿 / 逐批应用 / 从备份恢复 ----------
+  /** 保存（或覆盖）一批整理草稿；payload/cardIds 以 JSON 落库。 */
+  savePitfallDraft({ batchId, runId, bucket = '其他', payload = {}, cardIds = [], status = 'ready', createdAt = Date.now() } = {}) {
+    const id = String(batchId == null ? '' : batchId).trim();
+    const run = String(runId == null ? '' : runId).trim();
+    if (!id || !run) throw new Error('pitfall draft batchId/runId required');
+    const st = ['ready', 'applied', 'discarded'].includes(status) ? status : 'ready';
+    this.db.prepare(`INSERT INTO pitfall_cleanup_drafts(batch_id, run_id, bucket, payload_json, card_ids_json, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(batch_id) DO UPDATE SET run_id = excluded.run_id, bucket = excluded.bucket,
+        payload_json = excluded.payload_json, card_ids_json = excluded.card_ids_json,
+        status = excluded.status, created_at = excluded.created_at`)
+      .run(id, run, String(bucket == null ? '其他' : bucket), JSON.stringify(payload || {}),
+        JSON.stringify(Array.isArray(cardIds) ? cardIds : []), st, Number(createdAt) || Date.now());
+    return this.getPitfallDraft(id);
+  }
+
+  /** 读取一批草稿（payload / cardIds 已解析成对象/数组）。 */
+  getPitfallDraft(batchId) {
+    const r = this.db.prepare('SELECT * FROM pitfall_cleanup_drafts WHERE batch_id = ?').get(String(batchId));
+    if (!r) return null;
+    return {
+      batchId: r.batch_id,
+      runId: r.run_id,
+      bucket: r.bucket,
+      payload: parseJsonObject(r.payload_json),
+      cardIds: parseJsonArray(r.card_ids_json),
+      status: r.status,
+      createdAt: Number(r.created_at) || 0,
+    };
+  }
+
+  /** 按 run 列出草稿；可按状态过滤，按创建时间正序（批号顺序）。 */
+  listPitfallDrafts({ runId, status } = {}) {
+    const where = [];
+    const args = [];
+    if (runId !== undefined && runId !== null) { where.push('run_id = ?'); args.push(String(runId)); }
+    if (status !== undefined && status !== null) { where.push('status = ?'); args.push(String(status)); }
+    const sql = `SELECT * FROM pitfall_cleanup_drafts${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC, batch_id ASC`;
+    return this.db.prepare(sql).all(...args).map((r) => ({
+      batchId: r.batch_id,
+      runId: r.run_id,
+      bucket: r.bucket,
+      payload: parseJsonObject(r.payload_json),
+      cardIds: parseJsonArray(r.card_ids_json),
+      status: r.status,
+      createdAt: Number(r.created_at) || 0,
+    }));
+  }
+
+  /** 更新草稿状态（ready / applied / discarded）。 */
+  setPitfallDraftStatus(batchId, status) {
+    const st = ['ready', 'applied', 'discarded'].includes(status) ? status : null;
+    if (!st) throw new Error(`unknown pitfall draft status: ${status}`);
+    this.db.prepare('UPDATE pitfall_cleanup_drafts SET status = ? WHERE batch_id = ?').run(st, String(batchId));
+    return this.getPitfallDraft(batchId);
+  }
+
+  /**
+   * 应用一批草稿（单事务）：
+   *   1. 落盘前校验本批涉及的卡片自草稿生成后未被修改（updated_at 未变且仍存在），
+   *      有变化则整批标记过期/丢弃，不写任何数据；
+   *   2. merge 优先、toProject 次之、delete 最后，同一张卡只处理一次；
+   *   3. 任一步抛错整体回滚。
+   * 返回 { ok, stale?, changedIds?, mergedGroups, mergedCards, movedToProjects, deletedCards }。
+   */
+  applyPitfallDraft(batchId) {
+    const draft = this.getPitfallDraft(batchId);
+    if (!draft) return { ok: false, reason: 'missing' };
+    if (draft.status !== 'ready') return { ok: false, reason: 'status', status: draft.status };
+
+    const snapshot = new Map();
+    for (const item of draft.cardIds) {
+      if (item && typeof item === 'object' && item.id) snapshot.set(String(item.id), Number(item.updatedAt) || 0);
+      else if (typeof item === 'string') snapshot.set(item, null);
+    }
+    const inBatch = new Set(snapshot.keys());
+    const payload = draft.payload && typeof draft.payload === 'object' ? draft.payload : {};
+    const now = Date.now();
+
+    try {
+      return this.tx(() => {
+        // ---- 应用前快照校验：任何一张卡被改/被删，整批过期 ----
+        const changedIds = [];
+        for (const [id, at] of snapshot) {
+          const row = this.db.prepare('SELECT id, updated_at FROM memories WHERE id = ?').get(id);
+          if (!row || (at !== null && Number(row.updated_at) !== at)) changedIds.push(id);
+        }
+        if (changedIds.length) {
+          const err = new Error('pitfall draft stale');
+          err.code = 'PITFALL_DRAFT_STALE';
+          err.changedIds = changedIds;
+          throw err;
+        }
+
+        const used = new Set();
+        let mergedGroups = 0;
+        let mergedCards = 0;
+        let movedToProjects = 0;
+        let deletedCards = 0;
+        const getMem = (id) => {
+          const row = this.db.prepare(`SELECT ${MEMORY_COLS} FROM memories WHERE id = ?`).get(String(id));
+          return row ? memoryRow(row) : null;
+        };
+        const delMem = (id) => {
+          if (!inBatch.has(String(id)) || used.has(String(id))) return false;
+          used.add(String(id));
+          const r = this.db.prepare('DELETE FROM memories WHERE id = ?').run(String(id));
+          if (r.changes) deletedCards++;
+          return !!r.changes;
+        };
+
+        // ---- merge：保留卡写合并正文，旧 body 进 superseded，并入卡删除 ----
+        for (const op of Array.isArray(payload.merge) ? payload.merge : []) {
+          if (!op || typeof op !== 'object') continue;
+          const keepId = String(op.keepId == null ? '' : op.keepId);
+          if (!inBatch.has(keepId) || used.has(keepId)) continue;
+          const keep = getMem(keepId);
+          if (!keep) continue;
+          const mergeIds = (Array.isArray(op.mergeIds) ? op.mergeIds : [])
+            .map((x) => String(x))
+            .filter((id) => id && id !== keepId && inBatch.has(id) && !used.has(id));
+          const mergeRows = mergeIds.map(getMem).filter(Boolean);
+          if (!mergeRows.length && !Array.isArray(op.mergeIds)) continue;
+          used.add(keepId);
+          for (const id of mergeIds) used.add(id);
+          const oldBody = String(keep.body || '');
+          let mergedBody = String(op.mergedBody == null ? '' : op.mergedBody);
+          if (!mergedBody) {
+            mergedBody = [oldBody, ...mergeRows.map((m) => String(m.body || ''))].filter(Boolean).join('\n\n补充：');
+          }
+          const tags = dedupeList([
+            ...(keep.tags || []),
+            ...mergeRows.flatMap((m) => m.tags || []),
+            ...(Array.isArray(op.newTags) ? op.newTags : []),
+          ]);
+          const sourceIds = dedupeList([
+            ...(keep.sourceIds || []),
+            ...mergeRows.flatMap((m) => m.sourceIds || []),
+          ]);
+          this.db.prepare(`UPDATE memories SET body = ?, tags_json = ?, source_ids_json = ?, superseded = ?, updated_at = ? WHERE id = ?`)
+            .run(mergedBody, JSON.stringify(tags), JSON.stringify(sourceIds), oldBody, now, keepId);
+          for (const row of mergeRows) {
+            const r = this.db.prepare('DELETE FROM memories WHERE id = ?').run(row.id);
+            if (r.changes) mergedCards++;
+          }
+          mergedGroups++;
+        }
+
+        // ---- toProject：追加事项结论（归一化文本去重）后删除原卡；事项不存在则保留 ----
+        for (const op of Array.isArray(payload.toProject) ? payload.toProject : []) {
+          if (!op || typeof op !== 'object') continue;
+          const id = String(op.id == null ? '' : op.id);
+          if (!inBatch.has(id) || used.has(id)) continue;
+          const decision = String(op.decision == null ? '' : op.decision).trim();
+          const projectId = String(op.projectId == null ? '' : op.projectId);
+          if (!decision || !projectId) continue;
+          const proj = this.db.prepare('SELECT id, decisions_json, updated_at FROM projects WHERE id = ?').get(projectId);
+          if (!proj) continue;
+          const decisions = parseJsonArray(proj.decisions_json);
+          const norm = normalizeDecisionText(decision);
+          if (!decisions.some((d) => normalizeDecisionText(d) === norm)) {
+            decisions.push(decision);
+            this.db.prepare('UPDATE projects SET decisions_json = ?, updated_at = ? WHERE id = ?')
+              .run(JSON.stringify(decisions), now, projectId);
+          }
+          used.add(id);
+          const r = this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+          if (r.changes) movedToProjects++;
+        }
+
+        // ---- delete ----
+        for (const rawId of Array.isArray(payload.delete) ? payload.delete : []) delMem(rawId);
+
+        this.db.prepare("UPDATE pitfall_cleanup_drafts SET status = 'applied' WHERE batch_id = ?").run(draft.batchId);
+        return { ok: true, mergedGroups, mergedCards, movedToProjects, deletedCards };
+      });
+    } catch (e) {
+      if (e && e.code === 'PITFALL_DRAFT_STALE') {
+        // 过期批次标记为 discarded（status 只有 ready/applied/discarded 三态），并提示重跑
+        this.db.prepare("UPDATE pitfall_cleanup_drafts SET status = 'discarded' WHERE batch_id = ?").run(draft.batchId);
+        return { ok: false, stale: true, changedIds: e.changedIds || [] };
+      }
+      throw e;
+    }
+  }
+
+  /** 从记忆包恢复踩坑分组：单事务内先清空当前踩坑卡，再按原 id 写回备份里的踩坑卡；不动其它分组/事项/会话。 */
+  restorePitfallFromPack(pack) {
+    if (!pack || typeof pack !== 'object') throw new Error('invalid pitfall backup');
+    if (pack.version && pack.version !== MEMORY_PACK_VERSION) {
+      throw new Error(`invalid pitfall backup: version must be ${MEMORY_PACK_VERSION}`);
+    }
+    const group = MEMORY_GROUPS[3];
+    const cards = (Array.isArray(pack.memories) ? pack.memories : []).filter((m) => m && m.group === group);
+    return this.tx(() => {
+      const before = this.db.prepare('SELECT COUNT(*) AS n FROM memories WHERE group_name = ?').get(group).n;
+      this.db.prepare('DELETE FROM memories WHERE group_name = ?').run(group);
+      let restored = 0;
+      let skipped = 0;
+      for (let i = 0; i < cards.length; i++) {
+        const raw = cards[i];
+        const title = String(raw.title == null ? '' : raw.title).trim();
+        if (!title) { skipped++; continue; }
+        const id = raw.id ? String(raw.id) : crypto.randomUUID();
+        // 同 id 若属于其它分组，绝不覆盖（恢复只动踩坑分组）
+        const occupied = this.db.prepare('SELECT group_name FROM memories WHERE id = ?').get(id);
+        if (occupied) { skipped++; continue; }
+        const now = Date.now();
+        const createdAt = Number.isFinite(Number(raw.createdAt)) && raw.createdAt !== null && raw.createdAt !== ''
+          ? Number(raw.createdAt) : now;
+        const updatedAt = Number.isFinite(Number(raw.updatedAt)) && raw.updatedAt !== null && raw.updatedAt !== ''
+          ? Number(raw.updatedAt) : now;
+        const sortOrder = Number.isFinite(Number(raw.sortOrder)) && raw.sortOrder !== null && raw.sortOrder !== ''
+          ? Math.trunc(Number(raw.sortOrder)) : i;
+        this.db.prepare(`INSERT INTO memories(id, group_name, title, body, tags_json, source_ids_json, origin_label,
+          superseded, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(id, group, title, String(raw.body == null ? '' : raw.body),
+            JSON.stringify(normalizeList(raw.tags)), JSON.stringify(normalizeList(raw.sourceIds)),
+            String(raw.originLabel || '手动录入'), String(raw.superseded || ''), sortOrder, createdAt, updatedAt);
+        restored++;
+      }
+      return { restored, removed: Number(before) || 0, skipped };
+    });
+  }
+
+  /** 从 pitfall-*.json 备份文件恢复踩坑分组（版本不符 / JSON 损坏时抛明确错误）。 */
+  restorePitfallBackup(filePath) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    let pack;
+    try { pack = JSON.parse(text); } catch (e) { throw new Error(`无法读取备份 JSON：${String(e.message || e)}`); }
+    return { ...this.restorePitfallFromPack(pack), filePath };
+  }
+
+  /** sourceIds（会话 id）→ project_id：先查 conversations，查不到再查 skipped_conversations。 */
+  getConversationProjectMap(ids) {
+    const list = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x)).filter(Boolean))];
+    const out = {};
+    for (const id of list) out[id] = null;
+    if (!list.length) return out;
+    for (let i = 0; i < list.length; i += 500) {
+      const chunk = list.slice(i, i + 500);
+      const marks = chunk.map(() => '?').join(',');
+      for (const row of this.db.prepare(`SELECT id, project_id FROM conversations WHERE id IN (${marks})`).all(...chunk)) {
+        out[row.id] = row.project_id == null ? null : row.project_id;
+      }
+      for (const row of this.db.prepare(`SELECT id, project_id FROM skipped_conversations WHERE id IN (${marks})`).all(...chunk)) {
+        if (out[row.id] == null && row.project_id != null) out[row.id] = row.project_id;
+      }
+    }
+    return out;
+  }
+
   // ---------- 推进事项（projects） ----------
   listProjects({ includeArchived = false } = {}) {
     const where = includeArchived ? '' : ' WHERE archived = 0';
@@ -1855,6 +2130,24 @@ function parseJsonArray(text) {
     const v = JSON.parse(String(text));
     return Array.isArray(v) ? v : [];
   } catch { return []; }
+}
+
+/** JSON 对象解析：损坏或不是对象时返回 {}（草稿载荷兜底） */
+function parseJsonObject(text) {
+  if (text && typeof text === 'object' && !Array.isArray(text)) return text;
+  if (text == null || text === '') return {};
+  try {
+    const v = JSON.parse(String(text));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+
+/** 事项结论归一化：去全部空白与常见中英文标点后转小写，只用于「是否同一句」去重。 */
+function normalizeDecisionText(value) {
+  return String(value == null ? '' : value).trim()
+    .replace(/[\s\u3000]/g, '')
+    .replace(/[，,。.、；;：:！!？?（）()【】\[\]《》<>「」『』“”"'‘’`—–\-_/\\|·~@#$%^&*+=]/g, '')
+    .toLowerCase();
 }
 
 /** 入参数组归一化：去掉 null/undefined/空白项并转字符串 */

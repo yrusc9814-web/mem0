@@ -256,6 +256,33 @@ function mockInstall(opts) {
     }
     return list.filter((m) => !overrides.deletedMemories.has(m.id));
   }
+  function pitfallCleanupPreview() {
+    const longTitle = `${'超长踩坑标题用于检查合并列表换行'.repeat(2)}`;
+    return {
+      ok: true, status: 'preview', runId: 'run-demo', cardCount: 42,
+      backupFile: '/Users/demo/.mem0/backups/pitfall-2026-12-15T10-00-00-000Z.json',
+      batchTotal: 2, processed: 2,
+      buckets: [{ bucket: 'Windows', count: 20 }, { bucket: '其他', count: 22 }],
+      counts: { ready: 2, applied: 0, discarded: 0 }, notes: [],
+      drafts: [
+        {
+          batchId: 'run-demo-b1', bucket: 'Windows', status: 'ready', cardCount: 40,
+          merge: [
+            { keepId: 'm1', keepTitle: longTitle, mergeIds: ['m2'], mergeTitles: [`${longTitle}（旧）`], mergedBody: '合并正文', newTags: ['SQLite'] },
+            { keepId: 'm3', keepTitle: 'node:sqlite 读纳秒列报错', mergeIds: ['m4'], mergeTitles: ['SQLite 时间戳越界'], mergedBody: '合并正文', newTags: [] },
+          ],
+          toProject: [{ id: 'm5', title: longTitle, projectId: 'p1', projectName: LONG_CN, decision: '现象 → 根因 → 解决' }],
+          delete: [{ id: 'm6', title: longTitle }, { id: 'm7', title: '重复的 Windows 经验' }],
+          conflicts: [{ id: 'ghost', from: 'delete', reason: 'id-not-in-batch' }],
+        },
+        {
+          batchId: 'run-demo-b2', bucket: '其他', status: 'applied', cardCount: 2,
+          merge: [], toProject: [], delete: [{ id: 'm8', title: '已应用的删除卡' }], conflicts: [],
+        },
+      ],
+    };
+  }
+
   function convTitle(i) {
     if (i === 1) return `🧠 ${LONG_CN} —— 会话标题也要测试超长中文和 emoji 的排版`;
     if (i === 2) return LONG_EN;
@@ -498,6 +525,15 @@ function mockInstall(opts) {
       return { items: items.slice(off, off + (opts.limit || 20)), total: items.length };
     },
     restoreSkippedConversation: async () => ({ restored: 'rescan', state: buildState() }),
+    startPitfallCleanup: async () => ({ ...pitfallCleanupPreview(), state: buildState() }),
+    pausePitfallCleanup: async () => ({ ...pitfallCleanupPreview({ status: 'paused' }), state: buildState() }),
+    resumePitfallCleanup: async () => ({ ...pitfallCleanupPreview({ status: 'running' }), state: buildState() }),
+    pitfallCleanupState: async () => pitfallCleanupPreview(),
+    applyPitfallCleanupBatch: async () => ({ ok: true, preview: pitfallCleanupPreview(), state: buildState() }),
+    discardPitfallCleanupBatch: async () => ({ ok: true, preview: pitfallCleanupPreview(), state: buildState() }),
+    applyAllPitfallCleanup: async () => ({ ok: true, applied: 2, preview: pitfallCleanupPreview({ status: 'done', counts: { ready: 0, applied: 2, discarded: 0 } }), state: buildState() }),
+    listPitfallBackups: async () => [],
+    restorePitfallBackup: async () => ({ ok: false, canceled: true }),
     exportMemoryPack: async () => ({ ok: true, canceled: true }),
     importMemoryPack: async () => ({ ok: true, canceled: true, state: buildState() }),
     remove: async () => false,
@@ -911,6 +947,14 @@ async function runMain(page, ctx) {
     await page.waitForSelector('.pitfall-group');
     await page.waitForSelector('.pitfall-group .pitfall-expand');
     await page.waitForTimeout(80);
+  });
+  await record('memory-pitfall-cleanup', async () => {
+    await clickText(page, '#mem-track button', '整理踩坑库');
+    await page.waitForSelector('.pitfall-cleanup-panel');
+    await page.waitForSelector('.pitfall-batch');
+    const toggle = page.locator('.pitfall-batch .pb-toggle').first();
+    if (await toggle.count()) await toggle.click();
+    await page.waitForTimeout(120);
   });
   await record('memory-topic-actions', async () => {
     await page.locator('.topic-card').first().hover();

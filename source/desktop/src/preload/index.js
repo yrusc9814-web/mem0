@@ -47,6 +47,16 @@ contextBridge.exposeInMainWorld('mem0', {
   /** 跨设备记忆包导出 / 导入（mem0-memory-pack-v1） */
   exportMemoryPack: call('exportMemoryPack'),
   importMemoryPack: call('importMemoryPack'),
+  /** T9b-5：整理旧踩坑库（开始 / 暂停 / 续跑 / 状态预览 / 逐批应用丢弃 / 全部应用 / 备份恢复） */
+  startPitfallCleanup: call('startPitfallCleanup'),
+  pausePitfallCleanup: call('pausePitfallCleanup'),
+  resumePitfallCleanup: call('resumePitfallCleanup'),
+  pitfallCleanupState: call('pitfallCleanupState'),
+  applyPitfallCleanupBatch: call('applyPitfallCleanupBatch'),
+  discardPitfallCleanupBatch: call('discardPitfallCleanupBatch'),
+  applyAllPitfallCleanup: call('applyAllPitfallCleanup'),
+  listPitfallBackups: call('listPitfallBackups'),
+  restorePitfallBackup: call('restorePitfallBackup'),
   setSource: call('setSource'),
   rescan: call('rescan'),
   connectClient: call('connectClient'),

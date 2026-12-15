@@ -10,9 +10,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { MEMORY_GROUPS, isGenericWorkspace } = require('./db');
-const { sourceRoots } = require('./paths');
+const { sourceRoots, dataDir } = require('./paths');
 const {
   PITFALL_PRIMARY_TAGS,
+  normalizePrimaryTag,
   normalizeCardTags,
   primaryTagOf,
   scoreCandidate,
@@ -64,6 +65,11 @@ const AI_PITFALL_GROUP = '踩坑与经验库';
 const DEFAULT_OLD_BATCH = 20;
 /** T9b-3：相似合并最多送审的候选卡片数 */
 const PITFALL_MERGE_CANDIDATE_LIMIT = 15;
+/** T9b-5：旧踩坑库整理——模型归类每批上限 / 桶内整理批次大小 / 运行状态 kv / 备份目录 */
+const PITFALL_CLEANUP_CLASSIFY_MAX = 100;
+const PITFALL_CLEANUP_CHUNK = 40;
+const PITFALL_CLEANUP_KV = 'pitfall_cleanup_run';
+const PITFALL_BACKUP_DIR = 'backups';
 /** 后台每轮自动整理旧对话的默认上限（没有新会话待整理时才跑） */
 const AUTO_OLD_PER_TICK = 5;
 
@@ -734,6 +740,133 @@ function buildPitfallMergePrompt(newCard, candidates) {
   ].join('\n');
 }
 
+/**
+ * T9b-5：旧踩坑库「本地归类不了的卡片」批量归类 Prompt。
+ * 只发 {id,title,oldTags}，绝不发正文；每批 ≤100 张。
+ */
+function buildPitfallClassifyPrompt(cards) {
+  const list = (Array.isArray(cards) ? cards : []).map((c) => ({
+    id: String(c.id || ''),
+    title: String(c.title || ''),
+    oldTags: Array.isArray(c.tags) ? c.tags : [],
+  }));
+  return [
+    '你是踩坑与经验库的主标签归类助手。只输出一个 JSON 对象，不要解释或代码围栏。',
+    'JSON 结构：{"<卡片id>": "<主标签>", ...}；每个输入卡片都必须出现在结果里。',
+    `主标签只能是：${PITFALL_PRIMARY_TAGS.join(' / ')}`,
+    '只根据标题与旧标签判断；无法判断就填「其他」。',
+    '待归类卡片（只有 id/title/oldTags，没有正文）：',
+    JSON.stringify(list),
+  ].join('\n');
+}
+
+/**
+ * T9b-5：单批旧踩坑库整理 Prompt。
+ * 每张卡传 id、title、clipBody(body,1500)、tags，以及 sourceIds 对应会话的事项信息。
+ */
+function buildPitfallCleanupPrompt(cards) {
+  const list = (Array.isArray(cards) ? cards : []).map((c) => ({
+    id: String(c.id || ''),
+    title: String(c.title || ''),
+    body: clipBody(c.body, 1500),
+    tags: Array.isArray(c.tags) ? c.tags : [],
+    projectId: c.projectId || null,
+    projectName: c.projectName || '',
+  }));
+  return [
+    '你是踩坑与经验库的整理助手，只输出一个 JSON 对象，不要解释或代码围栏。',
+    'JSON 结构：',
+    '{"merge":[{"keepId":"...","mergeIds":["..."],"mergedBody":"...","newTags":["..."]}],',
+    ' "toProject":[{"id":"...","projectId":"...","decision":"一句话结论"}],',
+    ' "delete":["..."]}',
+    '规则：',
+    '- 只处理本批给出的 id，绝不编造 id；同一张卡只能出现在 merge / toProject / delete 其中一处。',
+    '- merge：只有讲的是同一个问题、同一根因才合并；mergedBody 必须保持「现象：…\\n根因：…\\n解决：…」三段，并保留双方所有具体细节（命令、版本号、报错原文）。',
+    '- toProject：只把「只和某个项目代码有关、换个项目用不上」的经验移入对应事项；有 projectId 的卡片才可移入，decision 写「现象 → 根因 → 解决」一句话。',
+    '- delete：只删明显重复、没有独立信息量的卡片。',
+    '- 没有可处理项就返回空数组。',
+    '本批卡片：',
+    JSON.stringify(list),
+  ].join('\n');
+}
+
+/**
+ * T9b-5：归一化模型返回的一批整理结果。
+ * - 所有 id 必须属于本批；
+ * - 一张卡只出现在一处：merge > toProject > delete，其余丢弃并记入 conflicts；
+ * - projectId 必须是存在的事项，否则该条改为「保留」；
+ * - mergedBody 防退化规则同 T9b-3：为空或长度 < 双方最长正文的 50% 时拼接兜底。
+ * 返回 { merge, toProject, delete, conflicts }。
+ */
+function normalizePitfallCleanupResult(data, cards, projects) {
+  const list = Array.isArray(cards) ? cards : [];
+  const byId = new Map(list.map((c) => [String(c.id), c]));
+  const projectMap = new Map((Array.isArray(projects) ? projects : []).map((p) => [String(p.id), p]));
+  const used = new Set();
+  const conflicts = [];
+  const merge = [];
+  const toProject = [];
+  const del = [];
+  const note = (id, from, reason) => conflicts.push({ id: String(id == null ? '' : id), from, reason });
+
+  // 1) merge 优先级最高
+  for (const raw of Array.isArray(data && data.merge) ? data.merge : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const keepId = String(raw.keepId == null ? '' : raw.keepId);
+    if (!byId.has(keepId)) { note(keepId, 'merge', 'id-not-in-batch'); continue; }
+    if (used.has(keepId)) { note(keepId, 'merge', 'already-used'); continue; }
+    const mergeIds = [];
+    for (const rawId of Array.isArray(raw.mergeIds) ? raw.mergeIds : []) {
+      const id = String(rawId == null ? '' : rawId);
+      if (!id) continue;
+      if (id === keepId) { note(id, 'merge', 'keep-and-merge-same'); continue; }
+      if (!byId.has(id)) { note(id, 'merge', 'id-not-in-batch'); continue; }
+      if (used.has(id)) { note(id, 'merge', 'already-used'); continue; }
+      if (mergeIds.includes(id)) { note(id, 'merge', 'duplicate-in-merge'); continue; }
+      mergeIds.push(id);
+    }
+    used.add(keepId);
+    for (const id of mergeIds) used.add(id);
+    const keepCard = byId.get(keepId);
+    const mergeCards = mergeIds.map((id) => byId.get(id));
+    const oldBodies = [keepCard.body, ...mergeCards.map((c) => c.body)].map((b) => String(b == null ? '' : b));
+    const threshold = Math.max(0, ...oldBodies.map((b) => b.length)) * 0.5;
+    let mergedBody = typeof raw.mergedBody === 'string' ? raw.mergedBody.trim() : '';
+    if (!mergedBody || mergedBody.length < threshold) {
+      mergedBody = oldBodies.filter(Boolean).join('\n\n补充：');
+    }
+    if (!mergedBody) mergedBody = oldBodies.find(Boolean) || '';
+    const newTags = Array.isArray(raw.newTags) ? raw.newTags.filter((t) => typeof t === 'string') : [];
+    merge.push({ keepId, mergeIds, mergedBody, newTags });
+  }
+
+  // 2) toProject 次之
+  for (const raw of Array.isArray(data && data.toProject) ? data.toProject : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = String(raw.id == null ? '' : raw.id);
+    if (!byId.has(id)) { note(id, 'toProject', 'id-not-in-batch'); continue; }
+    if (used.has(id)) { note(id, 'toProject', 'already-used'); continue; }
+    const projectId = String(raw.projectId == null ? '' : raw.projectId);
+    const decision = String(raw.decision == null ? '' : raw.decision).trim();
+    if (!projectId || !decision) { note(id, 'toProject', 'missing-project-or-decision'); continue; }
+    const project = projectMap.get(projectId);
+    if (!project) { note(id, 'toProject', 'project-not-found'); continue; } // 改为保留
+    used.add(id);
+    toProject.push({ id, projectId, projectName: String(project.name || ''), decision });
+  }
+
+  // 3) delete 最后
+  for (const rawId of Array.isArray(data && data.delete) ? data.delete : []) {
+    const id = String(rawId == null ? '' : rawId);
+    if (!byId.has(id)) { note(id, 'delete', 'id-not-in-batch'); continue; }
+    if (used.has(id)) { note(id, 'delete', 'already-used'); continue; }
+    used.add(id);
+    del.push(id);
+  }
+
+  return { merge, toProject, delete: del, conflicts };
+}
+
 /** 开头连续 think / thought 思考块（AC5.5：仅锚定字符串开头剥离，绝不扫描正文内部）。 */
 const LEADING_THINK_RE = /^\s*(?:<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>\s*)+/;
 
@@ -1262,6 +1395,8 @@ class AiOrganizer {
     this._checkDone = null;
     this._lastFailTransient = false;
     this._lastError = '';
+    this._pitfallRunning = false; // T9b-5：旧踩坑库整理是否正在跑（与整理队列共用串行锁）
+    this._pitfallPaused = false;
     this._ollamaEffortCache = new Map();
     this._loadConfig();
     this._refreshStatus();
@@ -2343,6 +2478,436 @@ class AiOrganizer {
     return this._createPitfallCard(conv, { title, body, tags });
   }
 
+  // ---------- T9b-5：整理旧踩坑库（备份 / 归类分桶 / 逐批草稿 / 预览应用 / 备份恢复） ----------
+  /** 备份目录：<数据目录>/backups */
+  _pitfallBackupDir() {
+    return path.join(dataDir(), PITFALL_BACKUP_DIR);
+  }
+
+  /** 列出历史 pitfall-*.json 备份（新的在前），供界面提示与选择。 */
+  listPitfallBackups() {
+    const dir = this._pitfallBackupDir();
+    try {
+      return fs.readdirSync(dir)
+        .filter((name) => /^pitfall-.*\.json$/.test(name))
+        .map((name) => {
+          const file = path.join(dir, name);
+          let mtime = 0;
+          try { mtime = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
+          return { name, file, mtime };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 回读校验备份文件：存在、可解析、踩坑卡数量等于预期。 */
+  _verifyPitfallBackupFile(file, expectedCount) {
+    try {
+      const pack = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!pack || !Array.isArray(pack.memories)) return false;
+      const n = pack.memories.filter((m) => m && m.group === AI_PITFALL_GROUP).length;
+      return n === expectedCount;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 备份：按 exportMemoryPack 的格式把完整记忆包写到 <数据目录>/backups/pitfall-<时间戳>.json，
+   * 再回读校验踩坑库卡片数一致；不一致返回 ok=false（调用方中止）。
+   */
+  backupPitfallLibrary({ dir } = {}) {
+    const pack = this.store.exportMemoryPack();
+    const count = (pack.memories || []).filter((m) => m && m.group === AI_PITFALL_GROUP).length;
+    const backupDir = dir || this._pitfallBackupDir();
+    fs.mkdirSync(backupDir, { recursive: true });
+    const stamp = new Date(Number(this.now()) || Date.now()).toISOString().replace(/[:.]/g, '-');
+    let file = path.join(backupDir, `pitfall-${stamp}.json`);
+    let n = 1;
+    while (fs.existsSync(file)) file = path.join(backupDir, `pitfall-${stamp}-${n++}.json`);
+    fs.writeFileSync(file, JSON.stringify(pack, null, 2), 'utf8');
+    if (!this._verifyPitfallBackupFile(file, count)) {
+      return { ok: false, file, count, error: '备份回读校验失败：踩坑卡数量不一致，已中止整理' };
+    }
+    return { ok: true, file, count };
+  }
+
+  _loadPitfallCleanupState() {
+    try {
+      const raw = this._getKv(PITFALL_CLEANUP_KV);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _savePitfallCleanupState(state) {
+    this._setKv(PITFALL_CLEANUP_KV, JSON.stringify(state));
+  }
+
+  /**
+   * 旧踩坑库整理预览：运行状态 + 按批草稿（含合并前后标题、目标事项名、删除标题、冲突记录）。
+   * 任何时候可调用；已应用的批次也保留在列表里标记 applied，便于用户看结果。
+   */
+  getPitfallCleanupPreview() {
+    const state = this._loadPitfallCleanupState();
+    if (!state) {
+      return { status: 'idle', drafts: [], counts: { ready: 0, applied: 0, discarded: 0 }, notes: [] };
+    }
+    let drafts = [];
+    try { drafts = this.store.listPitfallDrafts({ runId: state.runId }); } catch { drafts = []; }
+    const decorated = drafts.map((d) => {
+      const payload = d.payload && typeof d.payload === 'object' ? d.payload : {};
+      const titleOf = new Map((d.cardIds || []).map((x) => [String(x.id || ''), String(x.title || '')]));
+      const merge = (Array.isArray(payload.merge) ? payload.merge : []).map((op) => ({
+        keepId: op.keepId,
+        keepTitle: titleOf.get(String(op.keepId || '')) || '',
+        mergeIds: Array.isArray(op.mergeIds) ? op.mergeIds : [],
+        mergeTitles: (Array.isArray(op.mergeIds) ? op.mergeIds : []).map((id) => titleOf.get(String(id)) || ''),
+        mergedBody: String(op.mergedBody == null ? '' : op.mergedBody),
+        newTags: Array.isArray(op.newTags) ? op.newTags : [],
+      }));
+      const toProject = (Array.isArray(payload.toProject) ? payload.toProject : []).map((op) => ({
+        id: op.id,
+        title: titleOf.get(String(op.id || '')) || '',
+        projectId: op.projectId,
+        projectName: op.projectName || '',
+        decision: op.decision || '',
+      }));
+      const del = (Array.isArray(payload.delete) ? payload.delete : []).map((id) => ({
+        id,
+        title: titleOf.get(String(id || '')) || '',
+      }));
+      return {
+        batchId: d.batchId,
+        bucket: d.bucket,
+        status: d.status,
+        createdAt: d.createdAt,
+        cardCount: (d.cardIds || []).length,
+        merge,
+        toProject,
+        delete: del,
+        conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
+      };
+    });
+    const counts = {
+      ready: decorated.filter((d) => d.status === 'ready').length,
+      applied: decorated.filter((d) => d.status === 'applied').length,
+      discarded: decorated.filter((d) => d.status === 'discarded').length,
+    };
+    return {
+      status: state.status || 'idle',
+      runId: state.runId || '',
+      createdAt: state.createdAt || '',
+      startedAt: state.startedAt || 0,
+      backupFile: state.backupFile || '',
+      cardCount: Number(state.cardCount) || 0,
+      buckets: Array.isArray(state.buckets) ? state.buckets : [],
+      batchTotal: Array.isArray(state.plan) ? state.plan.length : 0,
+      processed: Number(state.processed) || 0,
+      cursor: Number(state.cursor) || 0,
+      notes: Array.isArray(state.notes) ? state.notes : [],
+      error: state.error || '',
+      drafts: decorated,
+      counts,
+    };
+  }
+
+  /**
+   * 开始一轮新的旧踩坑库整理：
+   *   1. 备份全部记忆包到 <数据目录>/backups/pitfall-<时间戳>.json 并回读校验；
+   *   2. 先本地按 primaryTagOf 归类，剩下只发 {id,title,oldTags}（每批 ≤100）让模型归类；
+   *   3. 每桶按标题排序切 40 张一批（一张卡只进一个批次）；
+   *   4. 后台逐批整理成草稿（可暂停 / 网络错误可继续）。
+   * background=true 时立即返回预览，整理在后台继续；默认等待整轮完成（测试用）。
+   */
+  async startPitfallCleanup({ background = false } = {}) {
+    if (this._pitfallRunning) return this.getPitfallCleanupPreview();
+    if (!this.store || typeof this.store.listMemories !== 'function') return { ok: false, status: 'error', error: '存储未就绪', drafts: [] };
+    const cards = this.store.listMemories({ group: AI_PITFALL_GROUP });
+    if (!cards.length) {
+      return { ok: true, status: 'empty', cardCount: 0, drafts: [], counts: { ready: 0, applied: 0, discarded: 0 }, notes: [] };
+    }
+    if (!this._aiUsable()) {
+      return { ok: false, status: 'unconfigured', error: '请先在设置页启用 AI 自动整理', cardCount: cards.length, drafts: [] };
+    }
+    const backup = this.backupPitfallLibrary();
+    if (!backup.ok) return { ok: false, status: 'aborted', error: backup.error || '备份失败', backup, drafts: [] };
+
+    const endCheck = await this._acquireCheck();
+    this._pitfallRunning = true;
+    try {
+      const notes = [];
+      const buckets = new Map();
+      const add = (tag, card) => {
+        if (!buckets.has(tag)) buckets.set(tag, []);
+        buckets.get(tag).push(card);
+      };
+      const remaining = [];
+      for (const card of cards) {
+        const primary = primaryTagOf(card);
+        if (primary !== '其他') add(primary, card);
+        else remaining.push(card);
+      }
+      // 本地归不了类的：只发 id/title/oldTags，最多 100 张一批
+      for (let i = 0; i < remaining.length; i += PITFALL_CLEANUP_CLASSIFY_MAX) {
+        const chunk = remaining.slice(i, i + PITFALL_CLEANUP_CLASSIFY_MAX);
+        let data = null;
+        try {
+          const text = await this.callChat([
+            { role: 'system', content: '你只返回严格 JSON，不返回任何解释或代码围栏。' },
+            { role: 'user', content: buildPitfallClassifyPrompt(chunk) },
+          ]);
+          data = parseLLMJson(text);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('返回不是 JSON 对象');
+        } catch (e) {
+          notes.push(`第 ${Math.floor(i / PITFALL_CLEANUP_CLASSIFY_MAX) + 1} 组标签归类失败（${shortError(e)}），${chunk.length} 张暂归「其他」`);
+          for (const card of chunk) add('其他', card);
+          continue;
+        }
+        for (const card of chunk) {
+          const raw = data[card.id];
+          const primary = normalizePrimaryTag(raw);
+          add(primary || '其他', card);
+        }
+      }
+
+      const runId = `p${Number(this.now()) || Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const plan = [];
+      let seq = 0;
+      const order = [...PITFALL_PRIMARY_TAGS];
+      const sortedBuckets = [...buckets.entries()].sort((a, b) => {
+        if (a[0] === '其他' && b[0] !== '其他') return 1;
+        if (b[0] === '其他' && a[0] !== '其他') return -1;
+        const ai = order.indexOf(a[0]);
+        const bi = order.indexOf(b[0]);
+        return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi);
+      });
+      for (const [bucket, list] of sortedBuckets) {
+        const sorted = list.slice().sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'zh'));
+        for (let i = 0; i < sorted.length; i += PITFALL_CLEANUP_CHUNK) {
+          const chunk = sorted.slice(i, i + PITFALL_CLEANUP_CHUNK);
+          plan.push({ batchId: `${runId}-b${++seq}`, runId, bucket, cardIds: chunk.map((c) => c.id) });
+        }
+      }
+      const state = {
+        runId,
+        status: 'running',
+        createdAt: new Date(Number(this.now()) || Date.now()).toISOString(),
+        startedAt: Number(this.now()) || Date.now(),
+        backupFile: backup.file,
+        cardCount: cards.length,
+        buckets: sortedBuckets.map(([bucket, list]) => ({ bucket, count: list.length })),
+        plan,
+        cursor: 0,
+        processed: 0,
+        notes,
+        error: '',
+      };
+      this._savePitfallCleanupState(state);
+      this._pitfallPaused = false;
+      if (background) {
+        this._runPitfallCleanupLoop(state)
+          .catch(() => {})
+          .finally(() => { this._pitfallRunning = false; endCheck(); });
+        return this.getPitfallCleanupPreview();
+      }
+      await this._runPitfallCleanupLoop(state);
+      return this.getPitfallCleanupPreview();
+    } catch (e) {
+      if (!background) throw e;
+      this._pitfallRunning = false;
+      endCheck();
+      return { ok: false, status: 'error', error: shortError(e), drafts: [] };
+    } finally {
+      if (!background) {
+        this._pitfallRunning = false;
+        endCheck();
+      }
+    }
+  }
+
+  /** 继续上一次暂停（或网络错误中断）的整理：跳过已有草稿的批次，从断点继续。 */
+  async resumePitfallCleanup({ background = false } = {}) {
+    if (this._pitfallRunning) return this.getPitfallCleanupPreview();
+    const state = this._loadPitfallCleanupState();
+    if (!state || !Array.isArray(state.plan) || state.status === 'done' || state.status === 'preview') {
+      return this.getPitfallCleanupPreview();
+    }
+    const endCheck = await this._acquireCheck();
+    this._pitfallRunning = true;
+    this._pitfallPaused = false;
+    state.status = 'running';
+    state.error = '';
+    this._savePitfallCleanupState(state);
+    try {
+      if (background) {
+        this._runPitfallCleanupLoop(state)
+          .catch(() => {})
+          .finally(() => { this._pitfallRunning = false; endCheck(); });
+        return this.getPitfallCleanupPreview();
+      }
+      await this._runPitfallCleanupLoop(state);
+      return this.getPitfallCleanupPreview();
+    } finally {
+      if (!background) {
+        this._pitfallRunning = false;
+        endCheck();
+      }
+    }
+  }
+
+  /** 请求暂停：当前批次结束后停住，状态置 paused；之后可续跑。 */
+  pausePitfallCleanup() {
+    this._pitfallPaused = true;
+    const state = this._loadPitfallCleanupState();
+    if (state && state.status === 'running') {
+      state.status = 'paused';
+      this._savePitfallCleanupState(state);
+    }
+    return this.getPitfallCleanupPreview();
+  }
+
+  /** 后台逐批循环：每批一次模型调用 + 存草稿；网络/超时/解析错误不算失败，停在断点可续跑。 */
+  async _runPitfallCleanupLoop(state) {
+    for (let i = Number(state.cursor) || 0; i < state.plan.length; i++) {
+      if (this._pitfallPaused) {
+        state.status = 'paused';
+        this._savePitfallCleanupState(state);
+        return this.getPitfallCleanupPreview();
+      }
+      const item = state.plan[i];
+      if (this.store.getPitfallDraft(item.batchId)) {
+        state.cursor = i + 1;
+        this._savePitfallCleanupState(state);
+        continue;
+      }
+      const all = this.store.listMemories({ group: AI_PITFALL_GROUP });
+      const byId = new Map(all.map((m) => [String(m.id), m]));
+      const cards = (item.cardIds || []).map((id) => byId.get(String(id))).filter(Boolean);
+      if (!cards.length) {
+        state.cursor = i + 1;
+        this._savePitfallCleanupState(state);
+        continue;
+      }
+      const projects = this.store.listProjects({ includeArchived: true });
+      const projectNameById = new Map(projects.map((p) => [String(p.id), String(p.name || '')]));
+      let convProjects = {};
+      try {
+        if (typeof this.store.getConversationProjectMap === 'function') {
+          convProjects = this.store.getConversationProjectMap(cards.flatMap((c) => c.sourceIds || []));
+        }
+      } catch { convProjects = {}; }
+      const enriched = cards.map((card) => {
+        let projectId = null;
+        for (const sid of card.sourceIds || []) {
+          const pid = convProjects[String(sid)];
+          if (pid) { projectId = pid; break; }
+        }
+        return {
+          id: card.id,
+          title: card.title,
+          body: card.body,
+          tags: card.tags || [],
+          projectId,
+          projectName: projectId ? (projectNameById.get(String(projectId)) || '') : '',
+        };
+      });
+      let data = null;
+      try {
+        const text = await this.callChat([
+          { role: 'system', content: '你只返回严格 JSON，不返回任何解释或代码围栏。' },
+          { role: 'user', content: buildPitfallCleanupPrompt(enriched) },
+        ]);
+        data = parseLLMJson(text);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('返回不是 JSON 对象');
+      } catch (e) {
+        // 网络错误不算失败：停在当前位置，用户可「继续整理」
+        state.status = 'paused';
+        state.error = shortError(e);
+        state.notes = Array.isArray(state.notes) ? state.notes : [];
+        state.notes.push(`第 ${i + 1}/${state.plan.length} 批整理中断（${shortError(e)}），可继续整理`);
+        this._savePitfallCleanupState(state);
+        return this.getPitfallCleanupPreview();
+      }
+      const normalized = normalizePitfallCleanupResult(data, cards, projects);
+      this.store.savePitfallDraft({
+        batchId: item.batchId,
+        runId: state.runId,
+        bucket: item.bucket,
+        payload: normalized,
+        cardIds: cards.map((c) => ({ id: c.id, title: c.title, updatedAt: c.updatedAt })),
+        status: 'ready',
+        createdAt: Number(this.now()) || Date.now(),
+      });
+      state.cursor = i + 1;
+      state.processed = i + 1;
+      state.updatedAt = Number(this.now()) || Date.now();
+      this._savePitfallCleanupState(state);
+    }
+    state.status = 'preview';
+    this._savePitfallCleanupState(state);
+    return this.getPitfallCleanupPreview();
+  }
+
+  /** 如果本轮所有草稿都已应用/丢弃，把运行状态置为 done。 */
+  _markPitfallCleanupDoneIfFinished() {
+    const state = this._loadPitfallCleanupState();
+    if (!state || !state.runId) return;
+    let drafts = [];
+    try { drafts = this.store.listPitfallDrafts({ runId: state.runId }); } catch { return; }
+    if (drafts.length && drafts.every((d) => d.status !== 'ready')) {
+      state.status = 'done';
+      this._savePitfallCleanupState(state);
+    }
+  }
+
+  /** 应用一批草稿（落盘前校验卡片是否被改；过期则该批不应用并提示重跑）。 */
+  applyPitfallCleanupBatch(batchId) {
+    const result = this.store.applyPitfallDraft(batchId);
+    this._markPitfallCleanupDoneIfFinished();
+    return { ...result, preview: this.getPitfallCleanupPreview() };
+  }
+
+  /** 丢弃一批草稿（不动任何卡片）。 */
+  discardPitfallCleanupBatch(batchId) {
+    const draft = this.store.setPitfallDraftStatus(batchId, 'discarded');
+    this._markPitfallCleanupDoneIfFinished();
+    return { ok: !!draft, draft, preview: this.getPitfallCleanupPreview() };
+  }
+
+  /** 全部应用：逐批单事务应用所有 ready 草稿；遇到过期批记录并继续其它批。 */
+  applyAllPitfallCleanup(runId) {
+    const state = this._loadPitfallCleanupState();
+    const rid = runId || (state && state.runId) || '';
+    const drafts = rid ? this.store.listPitfallDrafts({ runId: rid, status: 'ready' }) : [];
+    let applied = 0;
+    let stale = 0;
+    let failed = 0;
+    const errors = [];
+    for (const d of drafts) {
+      try {
+        const r = this.store.applyPitfallDraft(d.batchId);
+        if (r.ok) applied++;
+        else if (r.stale) stale++;
+      } catch (e) {
+        failed++;
+        errors.push(`${d.batchId}: ${shortError(e)}`);
+      }
+    }
+    this._markPitfallCleanupDoneIfFinished();
+    return { ok: true, applied, stale, failed, total: drafts.length, errors, preview: this.getPitfallCleanupPreview() };
+  }
+
+  /** 从 pitfall-*.json 备份恢复踩坑分组（只动踩坑库，不回滚已移入事项的结论）。 */
+  restorePitfallBackup(filePath) {
+    const result = this.store.restorePitfallBackup(filePath);
+    return { ok: true, ...result };
+  }
+
   /**
    * 主动整理历史旧会话（用户点击「整理旧对话」才调用）。
    * 按 limit 串行逐条处理；若后台这一轮正在跑则先等它结束，执行期间占住 _checking，
@@ -2440,6 +3005,10 @@ module.exports = {
   DEFAULT_OLD_BATCH,
   AUTO_OLD_PER_TICK,
   PITFALL_MERGE_CANDIDATE_LIMIT,
+  PITFALL_CLEANUP_CLASSIFY_MAX,
+  PITFALL_CLEANUP_CHUNK,
+  PITFALL_CLEANUP_KV,
+  PITFALL_BACKUP_DIR,
   DEFAULT_TIMEOUT_MS,
   REASONING_TIMEOUT_MS,
   HEAD_KEEP,
@@ -2449,6 +3018,9 @@ module.exports = {
   normalizeReasoningEffort,
   buildOrganizePrompt,
   buildPitfallMergePrompt,
+  buildPitfallClassifyPrompt,
+  buildPitfallCleanupPrompt,
+  normalizePitfallCleanupResult,
   buildEndpoint,
   buildModelsUrl,
   normalizeOrigin,

@@ -29,6 +29,11 @@
     skippedLoading: false,
     showSuperseded: new Set(),
     pitfallExpanded: new Set(), // 踩坑库按主标签分组后，哪些组点了「展开全部」
+    pitfallCleanupOpen: false,
+    pitfallCleanupData: null,
+    pitfallCleanupBusy: false,
+    pitfallCleanupExpanded: new Set(),
+    pitfallCleanupTimer: null,
     sessOpen: false,
     sumOpen: new Set(),
     sumEdit: null, // 记录页正在编辑标题与摘要的会话 id（与记忆页 editing 分开，互不阻塞刷新）
@@ -505,6 +510,249 @@
     return out;
   }
 
+  // ----- T9b-5：整理旧踩坑库（备份 / 后台草稿 / 预览逐批应用 / 从备份恢复） -----
+  function pitfallCleanupStatusText(d) {
+    const data = d || {};
+    const counts = data.counts || {};
+    const ready = Number(counts.ready) || 0;
+    const total = Number(data.batchTotal) || (Array.isArray(data.drafts) ? data.drafts.length : 0);
+    const done = Number(data.processed) || (Array.isArray(data.drafts) ? data.drafts.length : 0);
+    if (data.status === 'running') return `整理中 · ${done}/${total || '?'} 批`;
+    if (data.status === 'paused') return '已暂停 · 可继续整理';
+    if (data.status === 'preview') return `待预览 · ${ready} 批可应用`;
+    if (data.status === 'done') return '已完成';
+    if (data.status === 'empty') return '没有可整理的踩坑卡';
+    if (data.status === 'aborted') return '已中止';
+    if (data.status === 'unconfigured') return '未配置 AI';
+    return '尚未开始';
+  }
+
+  function stopPitfallCleanupPoll() {
+    if (ui.pitfallCleanupTimer) { clearTimeout(ui.pitfallCleanupTimer); ui.pitfallCleanupTimer = null; }
+  }
+
+  async function fetchPitfallCleanup() {
+    try { return await mem0.pitfallCleanupState(); } catch { return null; }
+  }
+
+  function schedulePitfallCleanupPoll() {
+    stopPitfallCleanupPoll();
+    if (!ui.pitfallCleanupOpen) return;
+    const d = ui.pitfallCleanupData;
+    if (!d || d.status !== 'running') return;
+    ui.pitfallCleanupTimer = setTimeout(async () => {
+      const next = await fetchPitfallCleanup();
+      if (next) ui.pitfallCleanupData = next;
+      if (ui.pitfallCleanupOpen) renderDetail();
+      schedulePitfallCleanupPoll();
+    }, 1200);
+  }
+
+  async function startPitfallCleanup() {
+    if (ui.pitfallCleanupBusy) return;
+    ui.pitfallCleanupBusy = true;
+    ui.pitfallCleanupOpen = true;
+    ui.pitfallCleanupData = { status: 'running', drafts: [], counts: {}, notes: [], batchTotal: 0, processed: 0 };
+    renderDetail();
+    try {
+      const r = await mem0.startPitfallCleanup();
+      if (r && r.state) setState(r.state);
+      if (r) ui.pitfallCleanupData = r;
+      if (r && r.ok === false && r.error) toast(r.error);
+      else if (r && r.status === 'empty') toast('没有可整理的踩坑卡');
+      else toast('已开始整理踩坑库，可随时停止并预览');
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    } finally {
+      ui.pitfallCleanupBusy = false;
+      if (ui.pitfallCleanupOpen) renderDetail();
+      schedulePitfallCleanupPoll();
+    }
+  }
+
+  async function pausePitfallCleanup() {
+    try {
+      const r = await mem0.pausePitfallCleanup();
+      if (r && r.state) setState(r.state);
+      if (r) ui.pitfallCleanupData = r;
+      toast('已请求暂停，当前批次结束后进入预览');
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    }
+    if (ui.pitfallCleanupOpen) renderDetail();
+    schedulePitfallCleanupPoll();
+  }
+
+  async function resumePitfallCleanup() {
+    if (ui.pitfallCleanupBusy) return;
+    ui.pitfallCleanupBusy = true;
+    try {
+      const r = await mem0.resumePitfallCleanup();
+      if (r && r.state) setState(r.state);
+      if (r) ui.pitfallCleanupData = r;
+      if (r && r.ok === false && r.error) toast(r.error);
+      else toast('继续整理踩坑库');
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    } finally {
+      ui.pitfallCleanupBusy = false;
+      if (ui.pitfallCleanupOpen) renderDetail();
+      schedulePitfallCleanupPoll();
+    }
+  }
+
+  async function applyPitfallCleanupBatch(batchId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await mem0.applyPitfallCleanupBatch(batchId);
+      if (r && r.state) setState(r.state);
+      if (r && r.preview) ui.pitfallCleanupData = r.preview;
+      if (r && r.stale) toast('该批卡片已被修改，本批未应用；请重新整理');
+      else if (r && r.ok) toast('已应用这一批');
+      else toast('这一批未应用');
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    }
+    if (ui.pitfallCleanupOpen) renderDetail();
+  }
+
+  async function discardPitfallCleanupBatch(batchId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await mem0.discardPitfallCleanupBatch(batchId);
+      if (r && r.state) setState(r.state);
+      if (r && r.preview) ui.pitfallCleanupData = r.preview;
+      toast('已丢弃这一批');
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    }
+    if (ui.pitfallCleanupOpen) renderDetail();
+  }
+
+  async function applyAllPitfallCleanup(btn) {
+    if (btn) btn.disabled = true;
+    const runId = ui.pitfallCleanupData && ui.pitfallCleanupData.runId;
+    try {
+      const r = await mem0.applyAllPitfallCleanup(runId);
+      if (r && r.state) setState(r.state);
+      if (r && r.preview) ui.pitfallCleanupData = r.preview;
+      if (r && r.stale) toast(`已应用 ${r.applied} 批，${r.stale} 批因卡片被修改未应用`);
+      else if (r && r.failed) toast(`已应用 ${r.applied} 批，${r.failed} 批失败`);
+      else toast(`已应用 ${r && r.applied ? r.applied : 0} 批`);
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    }
+    if (ui.pitfallCleanupOpen) renderDetail();
+  }
+
+  async function restorePitfallBackup() {
+    try {
+      const r = await mem0.restorePitfallBackup();
+      if (!r) return;
+      if (r.state) setState(r.state);
+      if (r.canceled) return;
+      if (r.ok) {
+        ui.pitfallCleanupOpen = true;
+        toast(`已从备份恢复 ${r.restored} 张踩坑卡`);
+      } else {
+        toast(r.error || '恢复失败');
+      }
+    } catch (e) {
+      toast(`操作失败：${(e && e.message) || e}`);
+    }
+    if (ui.pitfallCleanupOpen) renderDetail();
+  }
+
+  function pitfallCleanupPanel() {
+    const d = ui.pitfallCleanupData || { status: 'idle', drafts: [], counts: {}, notes: [] };
+    const drafts = Array.isArray(d.drafts) ? d.drafts : [];
+    const counts = d.counts || {};
+    const totals = {
+      ready: Number(counts.ready) || drafts.filter((x) => x.status === 'ready').length,
+      applied: Number(counts.applied) || 0,
+      discarded: Number(counts.discarded) || 0,
+    };
+    const backupName = d.backupFile ? String(d.backupFile).split(/[\\/]/).pop() : '';
+    const acts = [];
+    if (d.status === 'running') acts.push(btn('quiet-btn', '停止并预览', pausePitfallCleanup, 'pause'));
+    if (d.status === 'paused') acts.push(btn('btn sm', '继续整理', resumePitfallCleanup, 'refresh'));
+    if (totals.ready > 0) acts.push(btn('btn sm', '全部应用', (e) => applyAllPitfallCleanup(e.currentTarget)));
+    acts.push(btn('quiet-btn', '从备份恢复', restorePitfallBackup, 'undo'));
+    acts.push(btn('quiet-btn', '关闭', () => { ui.pitfallCleanupOpen = false; stopPitfallCleanupPoll(); renderDetail(); }, 'close'));
+
+    const children = [
+      h('div', { class: 'pc-head' },
+        h('div', { class: 'pc-head-left' },
+          h('span', { class: 'pc-title' }, '整理踩坑库'),
+          h('span', { class: `state-pill ${d.status === 'running' ? 'accent' : ''}` }, pitfallCleanupStatusText(d))),
+        h('div', { class: 'pc-acts' }, ...acts)),
+      h('div', { class: 'pc-meta' },
+        backupName ? `已备份 ${Number(d.cardCount) || 0} 张卡：${backupName}` : '开始前会先导出完整记忆包备份，回读校验通过才继续。',
+        h('span', { class: 'pc-restore-note' }, '从备份恢复只覆盖「踩坑与经验库」分组；已移入事项的结论不会自动撤回。')),
+    ];
+    if (d.error) children.push(h('div', { class: 'pc-error' }, d.error));
+    for (const note of Array.isArray(d.notes) ? d.notes : []) children.push(h('div', { class: 'pc-note' }, note));
+    if (!drafts.length) {
+      children.push(h('div', { class: 'empty pc-empty' }, d.status === 'idle'
+        ? '点「整理踩坑库」开始：先备份，再按主标签分桶，逐批生成合并/移入事项/删除草稿，确认后才写库。'
+        : (d.status === 'running' ? '正在分桶与生成第一批草稿…' : '本轮没有待处理批次。')));
+      children.push(h('div', { class: 'pc-foot' }, h('span', { class: 'pc-hint' }, '整理只动「踩坑与经验库」；不会删除任何会话或事项。')));
+      return h('div', { class: 'pitfall-cleanup-panel' }, ...children);
+    }
+    for (const batch of drafts) children.push(pitfallCleanupBatchCard(batch, totals));
+    children.push(h('div', { class: 'pc-foot' }, h('span', { class: 'pc-hint' }, `待应用 ${totals.ready} 批 · 已应用 ${totals.applied} 批 · 已丢弃 ${totals.discarded} 批`)));
+    return h('div', { class: 'pitfall-cleanup-panel' }, ...children);
+  }
+
+  function pitfallCleanupBatchCard(draft, totals) {
+    const ready = draft.status === 'ready';
+    const statusLabel = draft.status === 'applied' ? '已应用' : draft.status === 'discarded' ? '已丢弃' : '待应用';
+    const expanded = ui.pitfallCleanupExpanded.has(draft.batchId);
+    const parts = [h('div', { class: 'pb-head' },
+      h('span', { class: 'pb-bucket' }, draft.bucket || '其他'),
+      h('span', { class: 'pb-count' }, `${Number(draft.cardCount) || 0} 张`),
+      h('span', { class: `pb-status ${draft.status}` }, statusLabel))];
+    const merge = Array.isArray(draft.merge) ? draft.merge : [];
+    if (merge.length) {
+      parts.push(h('button', {
+        class: 'quiet-btn pb-toggle',
+        type: 'button',
+        onclick: () => {
+          if (ui.pitfallCleanupExpanded.has(draft.batchId)) ui.pitfallCleanupExpanded.delete(draft.batchId);
+          else ui.pitfallCleanupExpanded.add(draft.batchId);
+          renderDetail();
+        },
+      }, expanded ? '收起合并明细' : `合并 ${merge.length} 组`));
+      if (expanded) {
+        parts.push(h('div', { class: 'pb-merge' }, ...merge.map((m) => h('div', { class: 'pb-merge-item' },
+          h('span', { class: 'pb-before' }, (m.mergeTitles || []).join('、') || '（无并入卡）'),
+          h('span', { class: 'pb-arrow' }, ' → '),
+          h('span', { class: 'pb-after' }, m.keepTitle || '（保留卡）')))));
+      }
+    }
+    const toProject = Array.isArray(draft.toProject) ? draft.toProject : [];
+    if (toProject.length) {
+      parts.push(h('div', { class: 'pb-project' },
+        h('div', { class: 'pb-sec' }, `移入事项 ${toProject.length} 张`),
+        ...toProject.map((t) => h('div', { class: 'pb-row' }, `${t.title || t.id} → ${t.projectName || t.projectId || ''}`))));
+    }
+    const dels = Array.isArray(draft.delete) ? draft.delete : [];
+    if (dels.length) {
+      parts.push(h('div', { class: 'pb-delete' },
+        h('div', { class: 'pb-sec' }, `删除 ${dels.length} 张`),
+        ...dels.map((x) => h('div', { class: 'pb-row' }, x.title || x.id))));
+    }
+    if (Array.isArray(draft.conflicts) && draft.conflicts.length) {
+      parts.push(h('div', { class: 'pb-conflicts' }, `另有 ${draft.conflicts.length} 条非法/冲突 id 已丢弃（merge > toProject > delete 优先）`));
+    }
+    if (ready) {
+      parts.push(h('div', { class: 'pb-foot' },
+        btn('btn sm', '应用这一批', (e) => applyPitfallCleanupBatch(draft.batchId, e.currentTarget)),
+        btn('quiet-btn', '丢弃', (e) => discardPitfallCleanupBatch(draft.batchId, e.currentTarget))));
+    }
+    return h('div', { class: 'pitfall-batch', 'data-batch': draft.batchId, 'data-status': draft.status }, ...parts);
+  }
+
   function groupView(gid) {
     if (!gid) return [h('div', { class: 'empty' }, '记忆分组未就绪')];
     const meta = groupMeta(gid);
@@ -519,9 +767,12 @@
     const out = [h('div', { class: 'mem-head' },
       h('div', { class: 'mem-head-left' }, h('h1', {}, gid), h('span', { class: 'state-pill' }, `${all.length} 张卡片`)),
       h('div', { class: 'mem-head-acts' },
+        isPitfall ? h('button', { class: 'btn sm', type: 'button', onclick: startPitfallCleanup }, icon('spark'), '整理踩坑库') : null,
+        isPitfall ? h('button', { class: 'quiet-btn', type: 'button', onclick: restorePitfallBackup }, icon('undo'), '从备份恢复') : null,
         h('button', { class: `btn sm ${ui.pasteOpen ? 'active' : ''}`, type: 'button', onclick: () => { ui.pasteOpen = !ui.pasteOpen; ui.pasteDrafts = null; ui.editing = null; renderDetail(); } }, icon('import'), '粘贴导入'),
         h('button', { class: `btn sm ${ui.editing === 'new' ? 'active' : ''}`, type: 'button', onclick: () => { ui.editing = ui.editing === 'new' ? null : 'new'; ui.pasteOpen = false; renderDetail(); } }, icon('plus'), '新增卡片'),
         copyBtn))];
+    if (isPitfall && ui.pitfallCleanupOpen) out.push(pitfallCleanupPanel());
     if (isPitfall && tagCounts.size) {
       const pill = (t, n) => h('button', { class: `tag-pill ${ui.tagFilter === t ? 'on' : ''}`, type: 'button', onclick: () => { ui.tagFilter = t; renderDetail(); } }, t, h('span', { class: 'tag-pill-cnt' }, String(n)));
       out.push(h('div', { class: 'tag-filter-bar' }, pill('全部', all.length), ...[...tagCounts].sort((a, b) => b[1] - a[1]).map(([t, n]) => pill(t, n))));

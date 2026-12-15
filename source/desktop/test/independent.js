@@ -8070,6 +8070,357 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // T9b-5. 整理旧踩坑库：备份校验 / 分桶 / 草稿预览 / 逐批应用 / 从备份恢复
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, AI_PITFALL_GROUP, PITFALL_CLEANUP_CHUNK,
+      normalizePitfallCleanupResult, buildPitfallCleanupPrompt,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+
+    const addPit = (s, title, tags, body, extra = {}) => s.saveMemory({
+      group: AI_PITFALL_GROUP, title, body: body || `现象：${title}\n根因：根因\n解决：解决`, tags: tags || ['Windows'],
+      sourceIds: [], originLabel: 'AI 自动沉淀', ...extra,
+    });
+    const emptyOps = () => JSON.stringify({ merge: [], toProject: [], delete: [] });
+    const mkCleanupOrg = (s, chat) => {
+      const org = new AiOrganizer({ store: s });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      if (chat) org.callChat = chat;
+      return org;
+    };
+    const isClassify = (messages) => String(messages && messages[1] && messages[1].content).includes('主标签归类助手');
+    const isCleanup = (messages) => String(messages && messages[1] && messages[1].content).includes('踩坑与经验库的整理助手');
+
+    await t('T9b-5 结果校验', 'normalizePitfallCleanupResult：非法 id / 冲突优先级 merge>toProject>delete / 无效事项保留 / 正文过短兜底', () => {
+      const cards = [
+        { id: 'a', title: 'A', body: '现象：a\n根因：ra\n解决：sa', tags: ['Windows'] },
+        { id: 'b', title: 'B', body: '现象：b\n根因：rb\n解决：sb', tags: ['Windows'] },
+        { id: 'c', title: 'C', body: '短', tags: ['Windows'] },
+      ];
+      const projects = [{ id: 'p1', name: '目标事项' }];
+      const out = normalizePitfallCleanupResult({
+        merge: [{ keepId: 'a', mergeIds: ['b', 'not-in-batch'], mergedBody: '', newTags: ['SQLite'] }],
+        toProject: [{ id: 'a', projectId: 'p1', decision: '冲突卡' }, { id: 'c', projectId: 'missing', decision: '无效事项' }],
+        delete: ['b', 'a', 'ghost'],
+      }, cards, projects);
+      assert.deepEqual(out.merge.map((m) => [m.keepId, m.mergeIds]), [['a', ['b']]]);
+      assert.match(out.merge[0].mergedBody, /现象：a/);
+      assert.match(out.merge[0].mergedBody, /现象：b/, 'mergedBody 为空时拼接双方正文');
+      assert.deepEqual(out.toProject, [], 'a 已并入、c 的事项不存在 → 都改为保留');
+      assert.deepEqual(out.delete, [], 'b/a 已被 merge 占用、ghost 不在本批 → 全部丢弃');
+      assert.ok(out.conflicts.some((x) => x.id === 'not-in-batch' && x.from === 'merge' && x.reason === 'id-not-in-batch'));
+      assert.ok(out.conflicts.some((x) => x.id === 'c' && x.reason === 'project-not-found'));
+      assert.ok(out.conflicts.some((x) => x.id === 'ghost'));
+    });
+
+    await t('T9b-5 prompt', '单批 prompt 传 clipBody(1500) 正文与 sourceIds 事项信息，并要求保留现象/根因/解决', () => {
+      const long = `${'头'.repeat(900)}MIDDLE${'尾'.repeat(900)}`;
+      const prompt = buildPitfallCleanupPrompt([{
+        id: 'c1', title: '标题', body: long, tags: ['Windows'], projectId: 'p1', projectName: '事项甲',
+      }]);
+      assert.match(prompt, /"projectId":"p1"/);
+      assert.match(prompt, /事项甲/);
+      assert.ok(prompt.includes('现象：…\\n根因：…\\n解决：…'));
+      assert.ok(!prompt.includes('MIDDLE'), '正文必须 clipBody 到 1500（中间截掉）');
+    });
+
+    await t('T9b-5 备份', '备份写 pitfall-*.json 并回读校验踩坑卡数量；校验失败中止整理', async () => {
+      const s = freshStore();
+      addPit(s, '备份卡一', ['Windows']);
+      addPit(s, '备份卡二', ['Windows']);
+      s.saveMemory({ group: '个人与职业背景', title: '非踩坑卡', body: 'x' });
+      const org = mkCleanupOrg(s);
+      const b = org.backupPitfallLibrary();
+      assert.equal(b.ok, true);
+      assert.equal(b.count, 2);
+      assert.ok(b.file.includes(`${path.sep}backups${path.sep}pitfall-`));
+      const pack = JSON.parse(fs.readFileSync(b.file, 'utf8'));
+      assert.equal(pack.version, 'mem0-memory-pack-v1');
+      assert.equal(pack.memories.filter((m) => m.group === AI_PITFALL_GROUP).length, 2);
+      assert.equal(org._verifyPitfallBackupFile(b.file, 2), true);
+      assert.equal(org._verifyPitfallBackupFile(b.file, 1), false, '数量不一致必须校验失败');
+      const bad = path.join(path.dirname(b.file), 'pitfall-bad.json');
+      fs.writeFileSync(bad, JSON.stringify({ version: 'mem0-memory-pack-v1', memories: [] }));
+      assert.equal(org._verifyPitfallBackupFile(bad, 2), false);
+
+      org.backupPitfallLibrary = () => ({ ok: false, error: '备份回读校验失败' });
+      let calls = 0;
+      org.callChat = async () => { calls++; return emptyOps(); };
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.ok, false);
+      assert.equal(r.status, 'aborted');
+      assert.equal(calls, 0, '备份失败必须在调模型/分桶前中止');
+      assert.equal(s.listPitfallDrafts({}).length, 0);
+      s.close();
+    });
+
+    await t('T9b-5 分桶', '本地 primaryTagOf 直接入桶；剩余只发 id/title/oldTags 归类；非法值→其他', async () => {
+      const s = freshStore();
+      const a = addPit(s, 'Windows 卡', ['Windows']);
+      const b = addPit(s, '模型归类卡', ['奇怪标签'], '现象：不该发给归类模型的正文UNIQUE\n根因：r\n解决：s');
+      const c = addPit(s, '非法归类卡', [], '现象：c\n根因：r\n解决：s');
+      let classifyPrompt = '';
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) {
+          classifyPrompt = messages[1].content;
+          return JSON.stringify({ [b.id]: 'SQLite', [c.id]: '根本不存在的标签' });
+        }
+        return emptyOps();
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      const byBucket = Object.fromEntries(r.buckets.map((x) => [x.bucket, x.count]));
+      assert.equal(byBucket.Windows, 1);
+      assert.equal(byBucket.SQLite, 1);
+      assert.equal(byBucket['其他'], 1);
+      assert.ok(classifyPrompt.includes(b.id));
+      assert.ok(classifyPrompt.includes('奇怪标签'));
+      assert.ok(!classifyPrompt.includes('不该发给归类模型的正文UNIQUE'), '归类请求不得发送正文');
+      s.close();
+    });
+
+    await t('T9b-5 分桶', '归类网络失败：本批暂归「其他」并在预览注明；整理本身不失败', async () => {
+      const s = freshStore();
+      addPit(s, '未知卡一', ['??']);
+      addPit(s, '未知卡二', ['??']);
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) throw new Error('network down');
+        return emptyOps();
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.buckets.find((x) => x.bucket === '其他').count, 2);
+      assert.ok(r.notes.some((n) => n.includes('标签归类失败') && n.includes('其他')));
+      assert.equal(r.drafts.length, 1, '两张卡仍会进一个整理批次');
+      s.close();
+    });
+
+    await t('T9b-5 切块', '同桶 >40 张按标题排序切批，一张卡只进一个批次；45 张 = 40 + 5', async () => {
+      const s = freshStore();
+      const ids = [];
+      for (let i = 0; i < 45; i++) ids.push(addPit(s, `Windows 卡 ${String(i).padStart(2, '0')}`, ['Windows']).id);
+      const org = mkCleanupOrg(s, async () => emptyOps());
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.batchTotal, 2);
+      assert.equal(r.drafts.length, 2);
+      assert.deepEqual(r.drafts.map((d) => d.cardCount), [40, 5]);
+      const seen = r.drafts.flatMap((d) => (d.merge || []).length ? [] : []);
+      assert.deepEqual(seen, []);
+      const allIds = [];
+      for (const d of r.drafts) {
+        const draft = s.getPitfallDraft(d.batchId);
+        allIds.push(...draft.cardIds.map((x) => x.id));
+      }
+      assert.equal(new Set(allIds).size, 45, '一张卡只能出现在一个批次');
+      assert.equal(allIds.length, 45);
+      assert.ok(r.drafts.every((d) => d.bucket === 'Windows'));
+      assert.equal(PITFALL_CLEANUP_CHUNK, 40);
+      const all = org.applyAllPitfallCleanup(r.runId);
+      assert.equal(all.applied, 2);
+      assert.equal(all.preview.status, 'done');
+      s.close();
+    });
+
+    await t('T9b-5 预览应用', '预览显示合并前后标题/事项名/删除标题；应用一批写库并删除并入卡，事项结论追加', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '目标事项甲', decisions: ['已有结论'] });
+      const keep = addPit(s, '合并保留卡', ['Windows', 'Electron'], '现象：旧现象\n根因：旧根因\n解决：旧解决', { sourceIds: ['old-conv'] });
+      const merged = addPit(s, '被并入卡', ['Windows'], '现象：被并入现象\n根因：被并入根因\n解决：被并入解决', { sourceIds: ['merged-conv'] });
+      const move = addPit(s, '移入事项卡', ['Windows']);
+      const del = addPit(s, '删除卡', ['Windows']);
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) throw new Error('不应有归类调用');
+        return JSON.stringify({
+          merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：旧现象+被并入现象\n根因：旧根因+被并入根因\n解决：旧解决+被并入解决', newTags: ['SQLite'] }],
+          toProject: [{ id: move.id, projectId: proj.id, decision: '移入结论：现象 → 根因 → 解决' }],
+          delete: [del.id],
+        });
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.drafts.length, 1);
+      const d = r.drafts[0];
+      assert.equal(d.merge.length, 1);
+      assert.equal(d.merge[0].keepTitle, '合并保留卡');
+      assert.deepEqual(d.merge[0].mergeTitles, ['被并入卡']);
+      assert.equal(d.toProject[0].projectName, '目标事项甲');
+      assert.deepEqual(d.delete.map((x) => x.title), ['删除卡']);
+
+      const applied = org.applyPitfallCleanupBatch(d.batchId);
+      assert.equal(applied.ok, true);
+      const kept = s.getMemory(keep.id);
+      assert.match(kept.body, /旧现象\+被并入现象/);
+      assert.match(kept.body, /旧根因\+被并入根因/);
+      assert.equal(kept.superseded, '现象：旧现象\n根因：旧根因\n解决：旧解决');
+      assert.deepEqual(kept.tags, ['Windows', 'Electron', 'SQLite']);
+      assert.deepEqual(kept.sourceIds, ['old-conv', 'merged-conv']);
+      assert.equal(s.getMemory(merged.id), null);
+      assert.equal(s.getMemory(move.id), null);
+      assert.equal(s.getMemory(del.id), null);
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论', '移入结论：现象 → 根因 → 解决']);
+      assert.equal(applied.preview.drafts[0].status, 'applied');
+      assert.equal(applied.preview.counts.applied, 1);
+      s.close();
+    });
+
+    await t('T9b-5 丢弃', '逐批丢弃：状态 discarded、不删任何卡；已丢弃批次不能再应用', async () => {
+      const s = freshStore();
+      const card = addPit(s, '待丢弃卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => emptyOps());
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      const out = org.discardPitfallCleanupBatch(batchId);
+      assert.equal(out.ok, true);
+      assert.equal(out.preview.drafts[0].status, 'discarded');
+      assert.ok(s.getMemory(card.id), '丢弃不动卡片');
+      const again = org.applyPitfallCleanupBatch(batchId);
+      assert.equal(again.ok, false);
+      assert.equal(again.reason, 'status');
+      s.close();
+    });
+
+    await t('T9b-5 过期', '应用前卡片被修改：该批标记过期、不应用、提示重跑；其它卡不变', async () => {
+      const s = freshStore();
+      const keep = addPit(s, '过期保留卡', ['Windows']);
+      const merged = addPit(s, '过期并入卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：x\n根因：y\n解决：z', newTags: [] }],
+        toProject: [], delete: [],
+      }));
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      s.db.prepare('UPDATE memories SET body = ?, updated_at = updated_at + 1 WHERE id = ?').run('用户刚改过', merged.id);
+      const applied = org.applyPitfallCleanupBatch(batchId);
+      assert.equal(applied.ok, false);
+      assert.equal(applied.stale, true);
+      assert.ok(applied.changedIds.includes(merged.id));
+      assert.equal(s.getMemory(keep.id).body, '现象：过期保留卡\n根因：根因\n解决：解决', '整批不应用');
+      assert.equal(s.getMemory(merged.id).body, '用户刚改过', '被改卡片保持用户版本');
+      assert.equal(s.getPitfallDraft(batchId).status, 'discarded');
+      s.close();
+    });
+
+    await t('T9b-5 回滚', '应用事务中途注入错误：整体回滚，草稿仍 ready，卡片与事项都不变', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '回滚事项', decisions: ['原结论'] });
+      const keep = addPit(s, '回滚保留卡', ['Windows']);
+      const merged = addPit(s, '回滚并入卡', ['Windows']);
+      const move = addPit(s, '回滚移入卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：新\n根因：新\n解决：新', newTags: [] }],
+        toProject: [{ id: move.id, projectId: proj.id, decision: '回滚新结论' }],
+        delete: [],
+      }));
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      s.db.exec(`CREATE TRIGGER pit_block_delete BEFORE DELETE ON memories WHEN old.id = '${merged.id}' BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+      assert.throws(() => org.applyPitfallCleanupBatch(batchId), /boom/);
+      s.db.exec('DROP TRIGGER pit_block_delete');
+      assert.equal(s.getMemory(keep.id).body, '现象：回滚保留卡\n根因：根因\n解决：解决');
+      assert.equal(s.getMemory(keep.id).superseded, '');
+      assert.ok(s.getMemory(merged.id));
+      assert.ok(s.getMemory(move.id));
+      assert.deepEqual(s.getProject(proj.id).decisions, ['原结论']);
+      assert.equal(s.getPitfallDraft(batchId).status, 'ready');
+      s.close();
+    });
+
+    await t('T9b-5 去重', 'toProject 结论与事项已有 decisions 归一化去重；无效 projectId / 冲突 id 保留卡片并记入草稿', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '去重事项', decisions: ['已有结论 A'] });
+      const c1 = addPit(s, '结论重复卡', ['Windows']);
+      const c2 = addPit(s, '无效事项卡', ['Windows']);
+      const c3 = addPit(s, '冲突卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: c3.id, mergeIds: [c2.id], mergedBody: '现象：x\n根因：y\n解决：z', newTags: [] }],
+        toProject: [
+          { id: c1.id, projectId: proj.id, decision: ' 已有结论A。' },
+          { id: c2.id, projectId: 'not-exist', decision: '应保留' },
+        ],
+        delete: [c2.id],
+      }));
+      const r = await org.startPitfallCleanup();
+      const d = r.drafts[0];
+      assert.equal(d.toProject.length, 1);
+      assert.deepEqual(d.delete, [], 'c2 已被 merge 占用，delete 冲突丢弃');
+      assert.ok(d.conflicts.length >= 2);
+      org.applyPitfallCleanupBatch(d.batchId);
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论 A'], '归一化后同一句不重复追加');
+      assert.equal(s.getMemory(c1.id), null, '移入事项后原卡删除');
+      assert.equal(s.getMemory(c2.id), null, '合并且删除');
+      assert.ok(s.getMemory(c3.id), '保留卡仍在');
+      s.close();
+    });
+
+    await t('T9b-5 续跑', '批次网络失败：停在断点 paused 并记 note；恢复网络后 resume 继续且不重复已有草稿', async () => {
+      const s = freshStore();
+      for (let i = 0; i < 45; i++) addPit(s, `续跑卡 ${String(i).padStart(2, '0')}`, ['Windows']);
+      let fail = true;
+      const org = mkCleanupOrg(s, async (messages) => { if (isCleanup(messages)) throw new Error('net down'); return emptyOps(); });
+      const first = await org.startPitfallCleanup();
+      assert.equal(first.status, 'paused');
+      assert.ok(first.notes.some((n) => n.includes('整理中断')));
+      assert.equal(first.drafts.length, 0);
+      fail = false;
+      org.callChat = async () => emptyOps();
+      const second = await org.resumePitfallCleanup();
+      assert.equal(second.status, 'preview');
+      assert.equal(second.drafts.length, 2);
+      assert.equal(fail, false);
+      s.close();
+    });
+
+    await t('T9b-5 暂停', '暂停在批次之间生效；resume 从断点继续，不重复调用已完成批次', async () => {
+      const s = freshStore();
+      for (let i = 0; i < 45; i++) addPit(s, `暂停卡 ${String(i).padStart(2, '0')}`, ['Windows']);
+      let batchCalls = 0;
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isCleanup(messages)) {
+          batchCalls++;
+          if (batchCalls === 1) org.pausePitfallCleanup();
+        }
+        return emptyOps();
+      });
+      const paused = await org.startPitfallCleanup();
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.drafts.length, 1);
+      assert.equal(batchCalls, 1);
+      const resumed = await org.resumePitfallCleanup();
+      assert.equal(resumed.status, 'preview');
+      assert.equal(resumed.drafts.length, 2);
+      assert.equal(batchCalls, 2, '已完成的批次不重复调用');
+      s.close();
+    });
+
+    await t('T9b-5 恢复', '从备份恢复只动踩坑分组：卡片按原 id 写回、其他分组完全不变、事项结论不撤回', () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '恢复事项', decisions: ['备份前结论'] });
+      const a = addPit(s, '备份踩坑 A', ['Windows'], '现象：a\n根因：r\n解决：s', { sourceIds: ['ca'] });
+      const b = addPit(s, '备份踩坑 B', ['SQLite'], '现象：b\n根因：r\n解决：s');
+      const other = s.saveMemory({ group: '个人与职业背景', title: '背景卡', body: '背景正文', tags: ['画像'], sourceIds: ['cb'] });
+      const pack = s.exportMemoryPack();
+      const file = path.join(T, 'pitfall-restore-test.json');
+      fs.writeFileSync(file, JSON.stringify(pack));
+      const beforeOther = s.getMemory(other.id);
+      // 备份后：删一张踩坑卡、加一张新卡、改动事项结论
+      s.deleteMemory(a.id);
+      addPit(s, '备份后新增踩坑卡', ['Windows']);
+      s.db.prepare('UPDATE projects SET decisions_json = ? WHERE id = ?').run(JSON.stringify(['备份前结论', '备份后新增结论']), proj.id);
+      const out = s.restorePitfallBackup(file);
+      assert.equal(out.restored, 2);
+      const pits = s.listMemories({ group: AI_PITFALL_GROUP });
+      assert.deepEqual(pits.map((m) => m.id).sort(), [a.id, b.id].sort(), '保持原 id');
+      assert.equal(pits.find((m) => m.id === a.id).body, '现象：a\n根因：r\n解决：s');
+      assert.ok(!pits.some((m) => m.title === '备份后新增踩坑卡'), '恢复会清掉当前踩坑分组');
+      assert.deepEqual(s.getMemory(other.id), beforeOther, '其他分组卡片前后完全一致');
+      assert.deepEqual(s.getProject(proj.id).decisions, ['备份前结论', '备份后新增结论'], '已移入事项的结论不会自动撤回');
+      s.close();
+    });
+  }
+
+  // =====================================================================
   // 6. 覆盖安装（NSIS：先结束旧版进程）
   // =====================================================================
   {
