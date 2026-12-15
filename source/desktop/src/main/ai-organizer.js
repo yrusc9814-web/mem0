@@ -2711,7 +2711,13 @@ class AiOrganizer {
       this._pitfallPaused = false;
       if (background) {
         this._runPitfallCleanupLoop(state)
-          .catch(() => {})
+          .catch((e) => {
+            state.status = 'paused';
+            state.error = shortError(e);
+            state.notes = Array.isArray(state.notes) ? state.notes : [];
+            state.notes.push(`整理循环中断（${shortError(e)}），可继续整理`);
+            this._savePitfallCleanupState(state);
+          })
           .finally(() => { this._pitfallRunning = false; endCheck(); });
         return this.getPitfallCleanupPreview();
       }
@@ -2746,7 +2752,13 @@ class AiOrganizer {
     try {
       if (background) {
         this._runPitfallCleanupLoop(state)
-          .catch(() => {})
+          .catch((e) => {
+            state.status = 'paused';
+            state.error = shortError(e);
+            state.notes = Array.isArray(state.notes) ? state.notes : [];
+            state.notes.push(`整理循环中断（${shortError(e)}），可继续整理`);
+            this._savePitfallCleanupState(state);
+          })
           .finally(() => { this._pitfallRunning = false; endCheck(); });
         return this.getPitfallCleanupPreview();
       }

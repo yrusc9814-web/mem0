@@ -674,7 +674,7 @@
     };
     const backupName = d.backupFile ? String(d.backupFile).split(/[\\/]/).pop() : '';
     const acts = [];
-    if (d.status === 'running') acts.push(btn('quiet-btn', '停止并预览', pausePitfallCleanup, 'pause'));
+    if (d.status === 'running') acts.push(btn('quiet-btn', '停止并预览', pausePitfallCleanup, 'clock'));
     if (d.status === 'paused') acts.push(btn('btn sm', '继续整理', resumePitfallCleanup, 'refresh'));
     if (totals.ready > 0) acts.push(btn('btn sm', '全部应用', (e) => applyAllPitfallCleanup(e.currentTarget)));
     acts.push(btn('quiet-btn', '从备份恢复', restorePitfallBackup, 'undo'));
