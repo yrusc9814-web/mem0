@@ -7641,6 +7641,147 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // T9b-1. 踩坑库纯函数：标签枚举 / 归一化 / 打分 / 截断
+  // =====================================================================
+  {
+    const {
+      PITFALL_PRIMARY_TAGS, PITFALL_TAG_ALIASES,
+      normalizeTagKey, normalizePrimaryTag, primaryTagOf, normalizeCardTags,
+      titleKeywords, scoreCandidate, clipBody,
+    } = require(path.join(ROOT, 'src/main/pitfall'));
+
+    await t('T9b-1 枚举', '主标签枚举固定 15 项且顺序稳定；别名表是对象', () => {
+      assert.deepEqual(PITFALL_PRIMARY_TAGS, [
+        'Electron', 'Node.js', 'SQLite', 'Git', 'GitHub/CI', 'Windows', 'macOS/Linux',
+        'Chrome 扩展', '前端/CSS', '构建打包', '网络/代理', 'Python', 'AI/Prompt',
+        '性能与测试', '其他',
+      ]);
+      assert.equal(PITFALL_PRIMARY_TAGS.length, 15);
+      assert.equal(typeof PITFALL_TAG_ALIASES, 'object');
+      assert.ok(!Array.isArray(PITFALL_TAG_ALIASES));
+    });
+
+    await t('T9b-1 归一化', 'normalizeTagKey：trim / 小写 / 去空白与 . - _ /', () => {
+      assert.equal(normalizeTagKey('  Node.js  '), 'nodejs');
+      assert.equal(normalizeTagKey('NODE-JS'), 'nodejs');
+      assert.equal(normalizeTagKey('GitHub / Actions'), 'githubactions');
+      assert.equal(normalizeTagKey('我的 项目_名.A'), '我的项目名a');
+      assert.equal(normalizeTagKey('网络\u3000代理'), '网络代理');
+      assert.equal(normalizeTagKey(null), '');
+      assert.equal(normalizeTagKey(undefined), '');
+    });
+
+    await t('T9b-1 主标签', 'normalizePrimaryTag：枚举 / 全部指定别名 / 未知返回 null', () => {
+      const cases = {
+        'Node.js': 'Node.js', nodejs: 'Node.js', node: 'Node.js', npm: 'Node.js',
+        sqlite3: 'SQLite', 'node:sqlite': 'SQLite',
+        github: 'GitHub/CI', actions: 'GitHub/CI', ci: 'GitHub/CI', 'github actions': 'GitHub/CI',
+        'chrome扩展': 'Chrome 扩展', 'chrome extension': 'Chrome 扩展', 浏览器扩展: 'Chrome 扩展',
+        浏览器插件: 'Chrome 扩展', 扩展: 'Chrome 扩展',
+        css: '前端/CSS', html: '前端/CSS', 前端: '前端/CSS', react: '前端/CSS', vue: '前端/CSS',
+        打包: '构建打包', 'electron-builder': '构建打包', build: '构建打包', 安装包: '构建打包',
+        网络: '网络/代理', 代理: '网络/代理', proxy: '网络/代理', vpn: '网络/代理',
+        mac: 'macOS/Linux', macos: 'macOS/Linux', linux: 'macOS/Linux',
+        win: 'Windows', windows11: 'Windows', powershell: 'Windows',
+        prompt: 'AI/Prompt', llm: 'AI/Prompt', ai: 'AI/Prompt', 模型: 'AI/Prompt',
+        性能: '性能与测试', 测试: '性能与测试', test: '性能与测试',
+        git: 'Git', python: 'Python', pip: 'Python', electron: 'Electron',
+        '  WINDOWS  ': 'Windows',
+        ' 未知标签 ': null,
+        '': null,
+        null: null,
+      };
+      for (const [input, expected] of Object.entries(cases)) {
+        assert.equal(normalizePrimaryTag(input), expected, `别名归一化失败：${String(input)}`);
+      }
+    });
+
+    await t('T9b-1 主标签', 'primaryTagOf：tags[0] 失败依次试 tags[1..]，全失败→其他', () => {
+      assert.equal(primaryTagOf({ tags: ['Windows'] }), 'Windows');
+      assert.equal(primaryTagOf({ tags: ['unknown', 'npm'] }), 'Node.js');
+      assert.equal(primaryTagOf({ tags: ['unknown', 'also-unknown', 'SQLite'] }), 'SQLite');
+      assert.equal(primaryTagOf({ tags: ['unknown'] }), '其他');
+      assert.equal(primaryTagOf({ tags: [] }), '其他');
+      assert.equal(primaryTagOf({ tags: 'not-array' }), '其他');
+      assert.equal(primaryTagOf(null), '其他');
+    });
+
+    await t('T9b-1 卡片标签', 'normalizeCardTags：主标签第 0 位、去重、去项目名、最多 3 个', () => {
+      assert.deepEqual(
+        normalizeCardTags(['unknown', 'NodeJS', 'node.js', '  npm ', 'Windows', 'extra'], { projectNames: [] }),
+        ['Node.js', 'unknown', 'Windows'],
+        '主标签非首位时仍提升到 0；按 key 去重；同一主标签的别名不再作补充；最多 3 个'
+      );
+      assert.deepEqual(
+        normalizeCardTags(['Windows', '我的项目', 'SQLite'], { projectNames: ['我的 项目'] }),
+        ['Windows', 'SQLite'],
+        '项目名按 normalizeTagKey 比较后必须去掉'
+      );
+      assert.deepEqual(
+        normalizeCardTags(['我的项目', 'SQLite'], { projectNames: ['我的项目'] }),
+        ['SQLite'],
+        '首个标签是项目名时，主标签顺延到下一个合法值'
+      );
+      assert.deepEqual(normalizeCardTags(['未知'], { projectNames: [] }), ['其他', '未知'], '没有合法主标签时兜底为「其他」，自由标签保留为补充');
+      assert.deepEqual(normalizeCardTags([], {}), ['其他']);
+      assert.deepEqual(normalizeCardTags(null), ['其他']);
+      // 补充标签里的重复枚举值不再重复出现
+      assert.deepEqual(normalizeCardTags(['Electron', 'electron', 'Electron'], {}), ['Electron']);
+    });
+
+    await t('T9b-1 打分', 'titleKeywords：英文≥3字母、中文 2 字滑窗、去虚词；scoreCandidate 权重 3/2', () => {
+      const kw = titleKeywords('Electron 打包后白屏怎么排查 npm 报错');
+      assert.ok(kw.includes('electron'));
+      assert.ok(kw.includes('打包'));
+      assert.ok(kw.includes('白屏'));
+      assert.ok(kw.includes('npm'));
+      assert.ok(!kw.includes('怎么'), '常见虚词应被过滤');
+      assert.ok(!kw.includes('报错'), '泛化词应被过滤');
+      assert.ok(!kw.includes('ab'), '少于 3 个字母的英文词不参与');
+
+      // 1 个重叠标签 ×3 + 2 个关键词命中 ×2 = 7
+      assert.equal(scoreCandidate(
+        { title: 'Electron beta', tags: ['Electron'] },
+        { title: 'Electron beta crash', body: '', tags: ['electron'] }
+      ), 7);
+      // 中文 2 字滑窗：打包 / 白屏 都命中旧卡标题与正文
+      assert.equal(scoreCandidate(
+        { title: '打包白屏', tags: [] },
+        { title: '打包后白屏', body: '' }
+      ), 4);
+      // 2 个重叠标签 ×3 + 0 关键词 = 6
+      assert.equal(scoreCandidate(
+        { title: '完全不同的英文标题', tags: ['Node.js', 'Windows'] },
+        { title: '无关内容', body: '', tags: ['nodejs', 'windows'] }
+      ), 6);
+      assert.equal(scoreCandidate({ title: '完全无关', tags: ['Git'] }, { title: '另一个问题', body: '内容' }), 0);
+      assert.equal(scoreCandidate({ title: '', tags: [] }, { title: '', body: '' }), 0);
+      // 只比较旧卡正文前 300 字：300 字之后才出现的关键词不算命中
+      const old = { title: '无关标题', body: `${'x'.repeat(300)} Electron白屏` };
+      assert.equal(scoreCandidate({ title: 'Electron 白屏', tags: [] }, old), 0);
+    });
+
+    await t('T9b-1 截断', 'clipBody：≤max 原样；超长头 700 + 省略符 + 尾 700 且保住结尾', () => {
+      assert.equal(clipBody('short', 1500), 'short');
+      const exact = 'a'.repeat(1500);
+      assert.equal(clipBody(exact), exact, '正好等于 max 不截断');
+      const body = `${'头'.repeat(1000)}${'尾'.repeat(1000)}`;
+      const clipped = clipBody(body);
+      assert.equal(clipped.length, 1403);
+      assert.ok(clipped.startsWith('头'.repeat(700)));
+      assert.ok(clipped.endsWith('尾'.repeat(700)));
+      assert.ok(clipped.includes('\n…\n'));
+      assert.equal(clipBody('', 10), '');
+      assert.equal(clipBody(null), '');
+      const custom = clipBody('z'.repeat(500), 100);
+      assert.ok(custom.length <= 100, '自定义 max 不能超限');
+      assert.ok(custom.includes('\n…\n'));
+      assert.equal(clipBody('abcdef', 2), 'ab', 'max 小于省略符时直接截断');
+      assert.equal(clipBody('abcdef', 0), '');
+    });
+  }
+
+  // =====================================================================
   // 6. 覆盖安装（NSIS：先结束旧版进程）
   // =====================================================================
   {
