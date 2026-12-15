@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { classifyConversation, isFollowupSubstantive, isWebSource } = require('./classify');
+const { primaryTagOf } = require('./pitfall');
 const { dataDir } = require('./paths');
 
 const SCHEMA_VERSION = 2;
@@ -1892,15 +1893,17 @@ function skippedRow(r) {
   };
 }
 
-/** memories 行 → 对外对象（tags / sourceIds 解析成数组） */
+/** memories 行 → 对外对象（tags / sourceIds 解析成数组；primaryTag 由主进程统一计算，前端不再维护第二份枚举） */
 function memoryRow(r) {
   if (!r) return null;
+  const tags = parseJsonArray(r.tags_json);
   return {
     id: r.id,
     group: r.group_name,
     title: r.title,
     body: r.body,
-    tags: parseJsonArray(r.tags_json),
+    tags,
+    primaryTag: primaryTagOf({ tags }),
     sourceIds: parseJsonArray(r.source_ids_json),
     originLabel: r.origin_label,
     superseded: r.superseded || '',

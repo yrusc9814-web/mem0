@@ -234,6 +234,8 @@ function mockInstall(opts) {
       for (let i = 1; i <= count; i++) {
         const isPitfall = gid === groupIds[3];
         const tags = isPitfall ? [['Windows'], ['网络', 'SQLite'], ['采集与前端'], ['我自定义的特别长的标签名', 'SQLite']][i % 4] : [];
+        // 模拟主进程 listMemories 已补的 primaryTag（T9b-4：前端不再维护第二份枚举）
+        const primaryTag = isPitfall ? ({ Windows: 'Windows', 网络: '网络/代理', '采集与前端': '前端/CSS' })[tags[0]] || '其他' : undefined;
         list.push({
           id: `m-${gid}-${i}`,
           group: gid,
@@ -242,6 +244,7 @@ function mockInstall(opts) {
             ? `64 位纳秒时间戳超出 Number 安全范围。\n\n- 查询时显式列出需要的列，别用 \`SELECT *\`\n- 用 [官方文档](${LONG_URL}) 对照字段类型\n\n\`\`\`js\nconst rows = db.prepare('SELECT id, role, parts FROM messages WHERE session_id = ? ORDER BY orderKey').all(sid);\n\`\`\`\n\n${LONG_EN}`
             : `这是第 ${i} 张卡片的正文，用于检查长文本、中文换行、列表和代码块排版。\n\n- 先复现再修，修完补一条回归测试\n- ${LONG_URL}\n- ${'特别长的中文内容用来测试换行和省略号处理。'.repeat(3)}`,
           tags,
+          primaryTag,
           sourceIds: isPitfall && i <= 4 ? ['c1', 'c2', 'c3'] : i % 3 === 0 ? ['c4'] : [],
           originLabel: i % 2 ? 'AI 自动沉淀' : '手动录入',
           superseded: i === 2 ? '旧版：Windows 下 node:sqlite 读纳秒列报错，曾用 CAST 绕过但会丢精度。' : '',
@@ -903,6 +906,11 @@ async function runMain(page, ctx) {
     await page.waitForSelector('#mem-nav .mnav-btn');
     await clickText(page, '#mem-nav .mnav-btn', '踩坑与经验库');
     await page.waitForSelector('.topic-card');
+  });
+  await record('memory-pitfall-groups', async () => {
+    await page.waitForSelector('.pitfall-group');
+    await page.waitForSelector('.pitfall-group .pitfall-expand');
+    await page.waitForTimeout(80);
   });
   await record('memory-topic-actions', async () => {
     await page.locator('.topic-card').first().hover();

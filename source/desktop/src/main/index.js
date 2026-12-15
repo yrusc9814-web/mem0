@@ -182,7 +182,7 @@ const MEMORY_GROUP_META = {
   '个人与职业背景': { icon: 'user', copyLabel: '复制本页' },
   '协作与沟通准则': { icon: 'shield', copyLabel: '复制准则 MD' },
   '环境与工作流': { icon: 'monitor', copyLabel: '复制本页' },
-  '踩坑与经验库': { icon: 'bulb', copyLabel: '复制本页', presetTags: ['Windows', '网络', 'SQLite', '采集与前端'] },
+  '踩坑与经验库': { icon: 'bulb', copyLabel: '复制本页', presetTags: ['Windows', 'Electron', 'SQLite', '网络/代理'] },
 };
 const memoryGroupMeta = () => MEMORY_GROUPS.map((id) => ({ id, ...(MEMORY_GROUP_META[id] || { icon: 'bulb', copyLabel: '复制本页' }) }));
 

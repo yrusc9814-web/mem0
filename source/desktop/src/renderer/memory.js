@@ -28,6 +28,7 @@
     skippedLoaded: false,
     skippedLoading: false,
     showSuperseded: new Set(),
+    pitfallExpanded: new Set(), // 踩坑库按主标签分组后，哪些组点了「展开全部」
     sessOpen: false,
     sumOpen: new Set(),
     sumEdit: null, // 记录页正在编辑标题与摘要的会话 id（与记忆页 editing 分开，互不阻塞刷新）
@@ -454,6 +455,56 @@
       m.superseded && supOpen ? h('div', { class: 'topic-superseded-box' }, `旧版：${m.superseded}`) : null);
   }
 
+  /**
+   * 踩坑库分组：主标签由主进程 listMemories 统一给出（避免前端维护第二份枚举/别名表）。
+   * 组按张数倒序，「其他」永远最后；组内按 updatedAt 倒序。
+   */
+  function pitfallGroupBuckets(list) {
+    const map = new Map();
+    for (const m of list) {
+      const tag = m.primaryTag || '其他';
+      if (!map.has(tag)) map.set(tag, []);
+      map.get(tag).push(m);
+    }
+    const buckets = [...map.entries()].map(([tag, cards]) => [
+      tag,
+      cards.slice().sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)),
+    ]);
+    return buckets.sort((a, b) => {
+      if (a[0] === '其他' && b[0] !== '其他') return 1;
+      if (b[0] === '其他' && a[0] !== '其他') return -1;
+      if (b[1].length !== a[1].length) return b[1].length - a[1].length;
+      return String(a[0]).localeCompare(String(b[0]), 'zh');
+    });
+  }
+
+  /** 踩坑库分组视图：每组默认 3 条，可展开/收起；复用现有 topicCard 与配色。 */
+  function pitfallGroupedView(list) {
+    const out = [];
+    for (const [tag, cards] of pitfallGroupBuckets(list)) {
+      const expanded = ui.pitfallExpanded.has(tag);
+      const visible = expanded ? cards : cards.slice(0, 3);
+      const scopeIds = cards.map((m) => m.id);
+      out.push(h('section', { class: 'pitfall-group', 'data-tag': tag },
+        h('div', { class: 'pitfall-group-hd' },
+          h('span', { class: 'pitfall-group-name' }, tag),
+          h('span', { class: 'pitfall-group-cnt' }, `${cards.length} 张`)),
+        h('div', { class: 'topic-list' }, ...visible.map((m, i) => topicCard(m, scopeIds, i))),
+        cards.length > 3
+          ? h('button', {
+            class: 'quiet-btn pitfall-expand',
+            type: 'button',
+            onclick: () => {
+              if (ui.pitfallExpanded.has(tag)) ui.pitfallExpanded.delete(tag);
+              else ui.pitfallExpanded.add(tag);
+              renderDetail();
+            },
+          }, expanded ? '收起' : `展开全部 ${cards.length} 条`)
+          : null));
+    }
+    return out;
+  }
+
   function groupView(gid) {
     if (!gid) return [h('div', { class: 'empty' }, '记忆分组未就绪')];
     const meta = groupMeta(gid);
@@ -483,7 +534,11 @@
         : '还没有卡片。可以手动新增，或把已有的说明文档粘贴导入。'));
     }
     const scopeIds = shown.map((m) => m.id);
-    if (shown.length) out.push(h('div', { class: 'topic-list' }, ...shown.map((m, i) => topicCard(m, scopeIds, i))));
+    if (shown.length) {
+      // 搜索已有独立平铺视图；标签筛选有值时也直接平铺，只有「全部」才按主标签分组
+      if (isPitfall && ui.tagFilter === '全部') out.push(...pitfallGroupedView(shown));
+      else out.push(h('div', { class: 'topic-list' }, ...shown.map((m, i) => topicCard(m, scopeIds, i))));
+    }
     return out;
   }
 

@@ -2969,7 +2969,92 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.match(css, /\.lsb-btn \{[^}]*color:\s*var\(--accent\)/);
   });
 
-  section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
+  // ======================================================================
+  section('10h T9b-4：踩坑库按主标签分组 / 组头计数 / 默认 3 条 / 展开收起 / 搜索筛选平铺');
+  const pitCard = (id, primaryTag, tags, updatedAt, title = `经验 ${id}`) => ({
+    id, group: '踩坑与经验库', title, body: `正文 ${id}`,
+    tags: tags || [primaryTag], primaryTag, sourceIds: [], originLabel: 'AI 自动沉淀',
+    superseded: '', sortOrder: 1, createdAt: updatedAt, updatedAt,
+  });
+  const t9b4Memories = [
+    pitCard('w1', 'Windows', ['Windows', 'PowerShell'], 1_700_000_000_100, 'Windows 第一条'),
+    pitCard('w2', 'Windows', ['Windows'], 1_700_000_000_300, 'Windows 第二条'),
+    pitCard('w3', 'Windows', ['Windows'], 1_700_000_000_200, 'Windows 第三条'),
+    pitCard('w4', 'Windows', ['Windows'], 1_700_000_000_050, 'Windows 第四条'),
+    pitCard('s1', 'SQLite', ['SQLite'], 1_700_000_000_090, 'SQLite 第一条'),
+    pitCard('s2', 'SQLite', ['SQLite'], 1_700_000_000_080, 'SQLite 第二条'),
+    pitCard('s3', 'SQLite', ['SQLite'], 1_700_000_000_070, 'SQLite 第三条'),
+    pitCard('e1', 'Electron', ['Electron'], 1_700_000_000_060, 'Electron 第一条'),
+    pitCard('e2', 'Electron', ['Electron'], 1_700_000_000_040, 'Electron 第二条'),
+    // 主进程已经归一化：tags 里写的是别名，前端必须直接使用 primaryTag
+    pitCard('o1', 'Node.js', ['nodejs'], 1_700_000_000_030, 'Node 第一条'),
+    pitCard('x1', '其他', ['未知标签'], 1_700_000_000_020, '其他第一条'),
+  ];
+  const openPitfall = async (memories = t9b4Memories) => {
+    setFullState({ memories });
+    A.ev('window.mem0Ext.openMemory({ type: "group", id: "踩坑与经验库" })');
+    await tick2();
+  };
+  const pitGroups = () => A.byClass(A.el('mem-track'), 'pitfall-group');
+  const groupByName = (tag) => pitGroups().find((g) => A.text(A.byClass(g, 'pitfall-group-name')[0] || A.ctx.document.createElement('span')) === tag);
+
+  await test('分组：主标签组头 + 张数，按张数倒序，「其他」最后；组内按 updatedAt 倒序', async () => {
+    await openPitfall();
+    const groups = pitGroups();
+    assert.deepEqual(groups.map((g) => g.attrs['data-tag']), ['Windows', 'SQLite', 'Electron', 'Node.js', '其他'], '组按张数倒序且「其他」最后');
+    assert.deepEqual(groups.map((g) => A.text(A.byClass(g, 'pitfall-group-cnt')[0])), ['4 张', '3 张', '2 张', '1 张', '1 张']);
+    const win = groupByName('Windows');
+    const titles = A.byClass(win, 'topic-title').map((n) => A.text(n));
+    assert.deepEqual(titles, ['Windows 第二条', 'Windows 第三条', 'Windows 第一条'], '默认 3 条且按更新时间倒序');
+    assert.equal(groups[groups.length - 1].attrs['data-tag'], '其他', '「其他」永远最后');
+    assert.equal(groupByName('Node.js').attrs['data-tag'], 'Node.js', '直接使用主进程 primaryTag，而不是 tags[0]');
+    assertNoBadText('踩坑库分组');
+  });
+
+  await test('默认 3 条：展开全部 N 条 → 显示全部，再点收起回到 3 条', async () => {
+    await openPitfall();
+    const win = groupByName('Windows');
+    assert.equal(A.byClass(win, 'topic-card').length, 3, '默认每组只露前 3 条');
+    const expand = A.byClass(win, 'pitfall-expand')[0];
+    assert.ok(expand, '超过 3 条应有展开按钮');
+    assert.equal(A.text(expand), '展开全部 4 条');
+    await expand.click();
+    await tick2();
+    const win2 = groupByName('Windows');
+    assert.equal(A.byClass(win2, 'topic-card').length, 4, '展开后显示全部');
+    assert.equal(A.text(A.byClass(win2, 'pitfall-expand')[0]), '收起');
+    await A.byClass(win2, 'pitfall-expand')[0].click();
+    await tick2();
+    assert.equal(A.byClass(groupByName('Windows'), 'topic-card').length, 3, '收起后恢复 3 条');
+  });
+
+  await test('标签筛选有值时直接平铺；搜索有值时也平铺（不再分组）', async () => {
+    await openPitfall();
+    const winPill = A.byClass(A.el('mem-track'), 'tag-pill').find((b) => A.text(b).startsWith('Windows'));
+    assert.ok(winPill, '应有 Windows 标签胶囊');
+    await winPill.click();
+    await tick2();
+    assert.equal(pitGroups().length, 0, '标签筛选时不分页分组');
+    assert.equal(A.byClass(A.el('mem-track'), 'topic-card').length, 4, '平铺显示筛选结果');
+
+    const allPill = A.byClass(A.el('mem-track'), 'tag-pill').find((b) => A.text(b).startsWith('全部'));
+    await allPill.click();
+    await tick2();
+    assert.ok(pitGroups().length > 0, '回到「全部」恢复分组');
+
+    const q = A.el('mem-q');
+    q.value = 'Windows 第二条';
+    await q.dispatch('input', { target: q });
+    await new Promise((r) => setTimeout(r, 200));
+    await tick2();
+    assert.equal(pitGroups().length, 0, '搜索视图直接平铺');
+    assert.ok(A.byClass(A.el('mem-track'), 'search-hit-card').length >= 1);
+    q.value = '';
+    await q.dispatch('input', { target: q });
+    await new Promise((r) => setTimeout(r, 200));
+    await tick2();
+  });
+
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');
   const ipcMethods = [

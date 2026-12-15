@@ -141,6 +141,13 @@
 .tag-pill.on { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-soft); font-weight: 500; }
 .tag-pill-cnt { font-size: 11px; opacity: .75; }
 
+/* 踩坑与经验库：按主标签分组（组头 + 张数 + 默认 3 条） */
+.pitfall-group { display: grid; gap: 10px; margin-bottom: 20px; }
+.pitfall-group-hd { display: flex; align-items: center; gap: 8px; padding: 2px 4px; min-width: 0; }
+.pitfall-group-name { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pitfall-group-cnt { font-size: 11.5px; color: var(--muted); background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); padding: 0 7px; border-radius: 99px; white-space: nowrap; flex-shrink: 0; }
+.pitfall-expand { justify-self: start; margin-left: 4px; }
+
 /* 常驻模块：独立主题段落卡（.topic-card） */
 .topic-list { display: grid; gap: 12px; }
 .topic-card { background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); border-radius: 14px; padding: 16px 18px; transition: box-shadow .18s; }

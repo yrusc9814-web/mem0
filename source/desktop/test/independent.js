@@ -8042,6 +8042,34 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // T9b-4. 主进程给 listMemories 结果补 primaryTag（前端只消费一份枚举）
+  // =====================================================================
+  {
+    await t('T9b-4 主进程', 'listMemories / getMemory 返回 primaryTag：别名按枚举归一，无标签或未知标签→其他', () => {
+      const s = freshStore();
+      const g = '踩坑与经验库';
+      const a = s.saveMemory({ group: g, title: '别名卡', body: '正文', tags: ['nodejs'] });
+      const b = s.saveMemory({ group: g, title: '未知卡', body: '正文', tags: ['奇怪标签'] });
+      const c = s.saveMemory({ group: g, title: '无标签卡', body: '正文', tags: [] });
+      assert.equal(a.primaryTag, 'Node.js');
+      assert.equal(b.primaryTag, '其他');
+      assert.equal(c.primaryTag, '其他');
+      const byTitle = Object.fromEntries(s.listMemories({ group: g }).map((m) => [m.title, m]));
+      assert.equal(byTitle['别名卡'].primaryTag, 'Node.js');
+      assert.equal(s.getMemory(a.id).primaryTag, 'Node.js');
+      // tags 原数组保持不变，primaryTag 只是派生字段
+      assert.deepEqual(a.tags, ['nodejs']);
+      s.close();
+    });
+
+    await t('T9b-4 preset', 'index.js 踩坑库 presetTags 使用枚举里的常用值', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      assert.match(src, /'踩坑与经验库': \{ icon: 'bulb', copyLabel: '复制本页', presetTags: \['Windows', 'Electron', 'SQLite', '网络\/代理'\] \}/);
+      assert.ok(!src.includes("'采集与前端'"), '旧的非枚举标签应从 presetTags 移除');
+    });
+  }
+
+  // =====================================================================
   // 6. 覆盖安装（NSIS：先结束旧版进程）
   // =====================================================================
   {
