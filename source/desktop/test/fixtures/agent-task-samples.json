@@ -1,0 +1,330 @@
+{
+  "version": 1,
+  "note": "T10 会话判定回归样本：前 4 条是 Agent A 给 Agent B 派活的执行记录（含用户反馈里的 T-006 / T-005 原文骨架），后 7 条是真人反例。用 test/independent.js 逐条断言。",
+  "samples": [
+    {
+      "name": "t006-m4-dimcode",
+      "expect": "agent_task",
+      "why": "首条含 任务编号/目标/范围，且「不要执行 git commit、git reset 或 git push」命中约束 → 硬工单；后续是 Agent A 的修复清单与审核报告",
+      "source": "dimcode",
+      "messages": [
+        {
+          "role": "user",
+          "content": "任务编号：T-006\n目标：先将工作树中已验收的 M3 + VAN-278 四个修改文件独立提交为干净的本地阶段 commit（不 push），随后完成 M4 前两项工单，并在完成后把验证证据贴进报告。\n\n范围：\n- 工作目录与唯一 Git 仓库：`d:\\Vanta-pro\\dafan\\dafanxiaoguan-youhua\\app`（当前分支 `feat/ui-redesign`）。可只读参考仓库外的 `d:\\Vanta-pro\\dafan\\UI_REDESIGN_HANDOFF.md`，不要改动它。\n- Step 0 阶段提交范围：仅限当前工作树已修改的 4 个 M3 文件（`packages/mobile-app/index.html`、`packages/mobile-app/src/pages/home/home.vue`、`packages/mobile-app/src/styles/theme.css`、`packages/mobile-app/src/utils/request.ts`），按文件分组提交，提交信息用中文。\n- M4 工单 1：底部导航在 375px 宽度下横向溢出，需要把 `src/layouts/tabbar.vue` 改成 flex 等分并补一条回归用例。\n- M4 工单 2：首页概览卡片间距与设计稿不一致，按 handoff 文档第 4 节调整，截图对照后写进报告。\n\n明确不做：\n- 不要执行 `git commit`、`git reset` 或 `git push`（Step 0 的阶段提交除外，且只提交到本地分支）。\n- 严禁触碰或越界修改 `packages/mobile-app/src/pages/order/` 下的任何文件。\n- 不依赖网络，不新增第三方包，不改构建配置。\n\n验收人：主会话 Gate 2 独立复核。"
+        },
+        {
+          "role": "assistant",
+          "content": "收到。先核对工作树里的 4 个 M3 文件，然后按分组做阶段提交，再处理 M4 的两项工单。"
+        },
+        {
+          "role": "user",
+          "content": "继续，按任务文件执行，不要回头问我确认。"
+        },
+        {
+          "role": "assistant",
+          "content": "Step 0 已完成，3 个本地 commit，尚未 push。现在开始 M4 工单 1。"
+        },
+        {
+          "role": "user",
+          "content": "修复清单（按优先级，逐条回复处理方式）：\n\n[MAJOR-1] `src/layouts/tabbar.vue` 的 `v-for` 里没有写 `:key`，切换 tab 时组件复用导致高亮错位（L3980-3990）。\n[MAJOR-2] `packages/mobile-app/index.html` 的 viewport 缺少 `viewport-fit=cover`，刘海屏底部被遮挡。\n[MINOR-1] `src/styles/theme.css` 里 `--brand-primary` 与设计稿色值不一致，偏了一个色阶。\n[MINOR-2] 首页概览卡片用了 12px 间距，handoff 第 4 节要求 16px。\n[MINOR-3] `home.vue` 的 `formatAmount()` 在金额为 0 时返回空串，应显示 0.00。\n[MINOR-4] 弹窗关闭按钮缺少 `aria-label`，键盘用户无法识别。\n\n修复完成后把每条对应到具体行号，贴 `git diff --stat` 与构建输出。"
+        },
+        {
+          "role": "assistant",
+          "content": "已按清单逐条修复：MAJOR-1 补 key 并改为按路由名匹配；MAJOR-2 补 viewport-fit；MINOR 四项均已改，diff 只落在允许的 4 个文件内。"
+        },
+        {
+          "role": "user",
+          "content": "## 审核结论\n\n通过 6 项，退回 2 项：\n\n- [MAJOR-2] 仍未覆盖 iPad 分屏，需要补充 `env(safe-area-inset-bottom)`。\n- [MINOR-3] 金额格式化用了 `toFixed` 后没有处理 `NaN`。\n\n## 复核结果\n\n其余 4 项验证通过，构建产物正常。请在下一轮只处理这两条，其余不要改动。"
+        },
+        {
+          "role": "assistant",
+          "content": "已补 safe-area 与 NaN 分支，重新构建通过，改动仍只在这 4 个文件里。"
+        },
+        {
+          "role": "user",
+          "content": "任务编号：T-006-3\n目标：把弹窗视觉重制涉及的 3 个组件补齐暗色适配，并通过视觉回归。\n范围：\n- 只改 `src/components/modal/*.vue`\n- 明确不做：不动 `src/pages/` 下的业务页面\n验收标准：暗色与亮色两套截图均无文字溢出。"
+        }
+      ]
+    },
+    {
+      "name": "t005-van278-dimcode",
+      "expect": "agent_task",
+      "why": "可修改文件清单 / 明确不做 / 严禁触碰或越界 / 不要执行 git commit 或 git push 都在，字段 4 个 → 硬工单",
+      "source": "dimcode",
+      "messages": [
+        {
+          "role": "user",
+          "content": "任务编号：T-005（闭环 VAN-278 · M0~M3 Claude 独立二审加固修复）\n目标：在当前 `feat/ui-redesign` 工作树中，依据独立二审记录修复 `VAN-278` Claude 独立二审检出的 4 项 `[MAJOR]` 与 6 项轻量 `[MINOR]`，修复完成后保留在工作树供主会话 Gate 2 独立复核，不要执行 `git commit` 或 `git push`。\n\n范围：\n- 可修改文件清单（严格限定为以下 4 个文件）：\n  - `app/packages/mobile-app/index.html`\n  - `app/packages/mobile-app/src/pages/home/home.vue`\n  - `app/packages/mobile-app/src/styles/theme.css`\n  - `app/packages/mobile-app/src/utils/request.ts`\n- 明确不做（严禁触碰或越界）：\n  - 不要执行 `git commit`、`git reset` 或 `git push`（当前工作树中已有已验收的 M3 改动，不要一起提交）。\n  - 不要改动 `app/packages/mobile-app/src/pages/order/` 与 `src/router/` 下的文件。\n  - 不要新增依赖，不要改构建配置。\n- 可只读参考：`d:\\Vanta-pro\\dafan\\UI_REDESIGN_HANDOFF.md`。\n\n验收标准：4 项 MAJOR 全部复现并修复，6 项 MINOR 逐条说明处理方式，`npm run build` 通过，改动只落在上面 4 个文件里。"
+        },
+        {
+          "role": "assistant",
+          "content": "开始逐条复现二审问题，先处理 4 个 MAJOR，再排 MINOR。"
+        },
+        {
+          "role": "user",
+          "content": "二审修复清单如下，逐条回复处理方式与行号：\n\n[MAJOR-1] `request.ts` 的 `retry()` 在 401 时无限重试，缺少次数上限（L120-148）。\n[MAJOR-2] `home.vue` 的 `onMounted` 里注册了 `resize` 监听但从未移除，页面切换后泄漏。\n[MAJOR-3] `index.html` 的 CSP `connect-src` 遗漏了 `https://api.example.com`，生产环境请求被拦。\n[MAJOR-4] `theme.css` 的暗色变量覆盖顺序错误，`@media (prefers-color-scheme: dark)` 被后面的亮色规则覆盖。\n[MINOR-1] `formatAmount()` 未处理负数。\n[MINOR-2] 底部按钮点击态缺少 `:active` 样式。\n[MINOR-3] `home.vue` 里硬编码了中文字符串，应走 i18n。\n[MINOR-4] 概览卡片 `v-for` 缺少 `:key`。"
+        },
+        {
+          "role": "assistant",
+          "content": "4 项 MAJOR 已复现并修复，6 项 MINOR 中 5 项已改，MINOR-3 涉及 i18n 词条需要确认。"
+        },
+        {
+          "role": "user",
+          "content": "## 审核结论\n\nMAJOR-1/2/4 通过，MAJOR-3 需要提供浏览器控制台截图；MINOR-3 暂不修，i18n 词条由后续批次统一处理。\n\n## 交付物\n\n- 改动说明：`outputs/T-005-fix.md`\n- 构建日志：`outputs/T-005-build.log`\n\n下一步等主会话 Gate 2 复核，不要提交。"
+        },
+        {
+          "role": "assistant",
+          "content": "已补控制台截图与改动说明，工作树保持未提交状态。"
+        },
+        {
+          "role": "user",
+          "content": "复核结果：MAJOR-3 的 CSP 里还少了 `wss://`，实时通道会失败。请在 `index.html` 里补上，其余保持不动。\n\n验收结果：补完这一条即可进入 Gate 2。"
+        }
+      ]
+    },
+    {
+      "name": "glint-tm4b1-role",
+      "expect": "agent_task",
+      "why": "角色词「你是执行会话」+ 任务文件引用 + 任务编号/目标/范围/交付物 → 硬工单；后续是 Batch C/D 的机器清单",
+      "source": "dimcode",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你是执行会话，请完整执行任务文件 `tasks/T-M4-B1.md`（内容如下，无需再读文件）。\n\n任务编号：T-M4-B1\n目标：Glint 书见安卓化重制的 M4 批次 B1，落地首页书架与阅读页骨架，按 handoff 文档的间距与字号还原。\n\n范围：\n- 只改 `app/packages/mobile-app/` 下的文件\n- 明确不做：不动服务端接口与数据库迁移\n- 落盘位置：`app/packages/mobile-app/src/pages/shelf/`\n\n交付物：改动清单 + 自测截图 + `npm run build` 输出。\n\n前置强约束（必读）：tasks/RULES.md 里的提交作者与不 push 规则必须遵守；不要执行 git push。"
+        },
+        {
+          "role": "assistant",
+          "content": "已读任务文件，先搭骨架再补样式，完成后给截图。"
+        },
+        {
+          "role": "user",
+          "content": "Batch C 结果：\n\n| 页面 | 状态 | 说明 |\n| --- | --- | --- |\n| 书架 | 完成 | 网格 2 列，间距 16px |\n| 阅读页 | 完成 | 顶部标题栏与进度条 |\n\n- `shelf.vue` 新增 `loadBooks()`\n- `reader.vue` 新增 `syncProgress()`\n\n请继续 Batch D：暗色适配 + 空态插画。"
+        },
+        {
+          "role": "assistant",
+          "content": "Batch D 已开始，暗色变量沿用 theme.css 里已有的，不新增配色。"
+        },
+        {
+          "role": "user",
+          "content": "批量审核结果（Batch D）：\n\n- [BLOCKER] 空态插画在 375px 下被裁切，必须改 `object-fit: contain`。\n- [MINOR] 进度条圆角为 3px，设计稿是 2px。\n\n下一步工单：Batch E 只做首页书架的下拉刷新，范围限定 `shelf.vue`。"
+        }
+      ]
+    },
+    {
+      "name": "soft-hit-machine-followups",
+      "expect": "agent_task",
+      "why": "首条只有目标/范围（软命中），后续全是 [MAJOR-x] 清单与审核报告，没有真人实质 → 仍是执行记录",
+      "source": "dimcode",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：把 DimCode 里漏抓的执行记录排查一遍，找出判定规则漏掉的原因，并给出规则修改建议与回归样例。\n\n范围：\n- 只读取本机 DimCode 的抓取目录与本仓库源码，不要修改任何原始会话文件\n- 结论写到 `outputs/dimcode-miss-report.md`，样例放进测试夹具\n- 先复现问题，再改判定规则；每改一条都要有对照样例\n\n补充：这次排查不需要联网，也不要新增依赖。报告里要写清改规则前后对同一个会话的判定对照，方便回归。历史会话里 Agent A 与 Agent B 的往来都算执行记录，重点看「派活 + 审核结果」这类长对话为什么会被判成普通聊天。样例要能直接跑单测，别再靠人工点。"
+        },
+        {
+          "role": "assistant",
+          "content": "已定位到三个漏判原因：约束词是死字面量、后续长消息被当成真人实质、硬工单门槛过高。"
+        },
+        {
+          "role": "user",
+          "content": "排查结果（按命中量排序）：\n\n[MAJOR-1] 约束词表里只有「不要 push」「只读参考」等固定串，反引号会打断匹配（`classify.js` L34-L53）。\n[MAJOR-2] `isFollowupSubstantive` 把 ≥25 字的机器清单算成真人实质（L241-L251）。\n[MINOR-1] 硬工单要求 score ≥3，任务编号+目标+范围只有 2 分。\n\n下一步工单：按这份清单改 classify.js，并补 6 个真人反例。"
+        }
+      ]
+    },
+    {
+      "name": "human-login-color",
+      "expect": "chat",
+      "why": "真人长需求带 目标/范围，后续是短句追问与改色指令（不是机器清单）",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：把登录页整体换成新的品牌蓝，顺手把「记住我」和「忘记密码」的间距调舒服一点。\n\n范围：\n- 登录页 `src/pages/login.vue`\n- 主题变量 `src/styles/theme.css` 里新增的品牌色\n别的页面先不要动，等我看到效果再决定要不要铺开。现在的米白背景我挺喜欢的，留着；输入框圆角保持 8px，高度可以再加 2px，手机上点起来更顺手。按钮文字我想用白色，但别用纯白，用那种稍微暖一点的白色，和背景能拉开一点层次。\n\n另外登录页底部的备案信息现在太小了，放大到 12px，颜色用次要文字色就行，不要抢视线。注册入口先不加，等产品确认。哦对了，错误提示的文案也顺手统一成中文，别中英混着。"
+        },
+        {
+          "role": "assistant",
+          "content": "好的，我先改登录页和主题变量，其他页面不动。"
+        },
+        {
+          "role": "user",
+          "content": "为什么这里还报错？"
+        },
+        {
+          "role": "assistant",
+          "content": "这是旧的构建缓存，清一下 dist 再跑就好。"
+        },
+        {
+          "role": "user",
+          "content": "改成蓝色吧"
+        },
+        {
+          "role": "user",
+          "content": "不对，我说的是登录页"
+        }
+      ]
+    },
+    {
+      "name": "human-export-markdown",
+      "expect": "chat",
+      "why": "真人需求 + 「能不能按月份分文件」「第三个按钮位置不对」这类口语追问，含续跑「继续」也不影响",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：给记录页加一个导出功能，能把勾选的会话导出成 Markdown，文件按会话标题命名，消息里保留我的提问和 AI 的回答，代码块不要被转义。\n\n范围：\n- 记录页 `src/renderer/app.js`\n- 主进程导出逻辑 `src/main/index.js`\n先只考虑本地会话，浏览器插件抓的那些等以后再说。导出的文件我打算直接放到 Obsidian 库里，所以文件名里不要有冒号和斜杠，空格换成下划线。如果标题为空就用首句，首句也空就用时间戳。\n\n另外导出的 Markdown 顶部加一行元信息，写来源、时间和消息条数，方便我以后检索。导出的文件不要覆盖同名文件，重名就加序号。导出的目录固定用「导出」两个字，不要每次弹选择框，烦。"
+        },
+        {
+          "role": "assistant",
+          "content": "明白，先做本地会话的 Markdown 导出，文件名做净化处理。"
+        },
+        {
+          "role": "user",
+          "content": "这个导出能不能按月份分文件？"
+        },
+        {
+          "role": "user",
+          "content": "截图里第三个按钮位置还是不对"
+        },
+        {
+          "role": "user",
+          "content": "继续"
+        }
+      ]
+    },
+    {
+      "name": "human-ticket-shaped",
+      "expect": "chat",
+      "why": "首条长得像工单（任务编号/目标/范围/验收标准 → 硬工单），但后续都是真人在讨论方案，≥2 条且占 100% → chat",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "任务编号：需求-12\n目标：给设置页加一个「不抓取短会话」的开关，默认关闭，切换后立即生效并持久化。\n\n范围：\n- 设置页 `src/pages/settings.vue`\n- 文案 `src/i18n/zh-CN.ts`\n验收标准：开关能持久化，重启后保持；关掉后新入库的短会话照常做 AI 整理。\n\n说明：这是我自己要做的功能，不是派给另一个 AI 的任务单。你先帮我看看现在的代码结构该怎么改，别急着动手。设置页现在已经有「不抓取 AI 执行记录」的开关，我想让两个开关并排放在同一行，间距和现在保持一致，不要新开一段。持久化还是走 kv 表，键名你提议一个，我来定。哦对了，开关旁边加一句说明，别写太长，一行能放下就行。"
+        },
+        {
+          "role": "assistant",
+          "content": "建议键名 short_chat_skip，开关放在现有开关右边，默认关闭。"
+        },
+        {
+          "role": "user",
+          "content": "为什么不用方案二？"
+        },
+        {
+          "role": "assistant",
+          "content": "方案二要多建一张表，对这个粒度没必要。"
+        },
+        {
+          "role": "user",
+          "content": "那 Windows 下权限怎么处理？"
+        },
+        {
+          "role": "user",
+          "content": "改成蓝色吧"
+        }
+      ]
+    },
+    {
+      "name": "human-code-review",
+      "expect": "chat",
+      "why": "真人请 AI 审代码（角色词 + 长文），后续是口语讨论，工单字段 0 → 软命中，真人实质 ≥2 → chat",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你是一位资深前端，帮我看看下面这段上传组件的实现有没有问题，重点是并发和失败重试。\n\n```js\nasync function upload(files) {\n  for (const f of files) {\n    await fetch('/api/upload', { method: 'POST', body: f });\n  }\n}\n```\n\n背景：现在用户一次拖 10 个文件进来，页面会卡住，失败了也不知道是哪个文件失败。我想知道要不要改成并发上传，并发数控制在多少比较合适，失败的文件怎么提示用户重试比较自然。不要太复杂的方案，能小改就小改，我这边维护的人不多。要是有更省事的写法，你直接说，我按你说的改。"
+        },
+        {
+          "role": "assistant",
+          "content": "建议并发 3，失败文件单独列出来提供重试。"
+        },
+        {
+          "role": "user",
+          "content": "这段我不太懂，为什么要用队列？"
+        },
+        {
+          "role": "user",
+          "content": "那如果断网了怎么办？"
+        }
+      ]
+    },
+    {
+      "name": "human-paste-log",
+      "expect": "chat",
+      "why": "真人把日志贴上来（3 条列表但没代码路径/反引号，不算机器味）+ 直接问是不是端口冲突",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：修掉启动时偶发的端口占用报错，让插件桥在端口被占时自动换一个并提示。\n\n范围：\n- `src/main/bridge.js`\n- 启动日志 `src/main/index.js`\n不用改插件端，插件那边能读到我回传的端口。现在的问题是第二次启动偶尔直接失败，日志里只有一行 EADDRINUSE，看不出是谁占的。我想让它在 3791 被占时顺延到 3792、3793，最多试三次，然后把实际端口写进配对码里。提示语别太吓人，就说「已自动切换端口」就行。\n\n另外帮我确认一下，杀掉进程后端口多久能释放，这个我没搞明白。改完把 3791、3792 都占上的情况也试一下，我要看到三次都失败时的提示。"
+        },
+        {
+          "role": "assistant",
+          "content": "先贴一下失败时的完整日志，我看看是哪一步报的。"
+        },
+        {
+          "role": "user",
+          "content": "我把日志贴一下：\n\n- 启动时报 EADDRINUSE\n- 重试三次后退出\n- 关掉插件后正常\n\n是不是端口冲突？"
+        },
+        {
+          "role": "user",
+          "content": "那我先关掉插件试试"
+        }
+      ]
+    },
+    {
+      "name": "human-daily-review-page",
+      "expect": "chat",
+      "why": "真人产品需求 + 「太复杂了，能不能简单点」「不对，我说的不是这个页面」这类口语反馈",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：做一个「每日复盘」的小页面，每天自动把当天的会话按来源汇总，给出三条我今天最值得记住的结论。\n\n范围：\n- 新页面 `src/renderer/review.js` 与对应样式\n- 首页加一个入口按钮\n不要动记忆页和设置页。数据先只用本地的会话和摘要，不用接模型；等我用几天觉得有用，再考虑让它自动生成结论。页面顶部显示日期，下面按来源分块，每块最多三条，多了就折叠。\n\n按钮文案我还没想好，先叫「今日复盘」，小一点，别抢「查看全部」的位置。颜色就用现在的灰蓝，不用新加颜色。页面空了也别显示空白，给一句「今天还没有会话」。手机上也要能看，别只考虑桌面。做完把宽度 900 和 1280 的截图都给我。"
+        },
+        {
+          "role": "assistant",
+          "content": "好的，先做只读汇总页面，不接模型。"
+        },
+        {
+          "role": "user",
+          "content": "我觉得这样太复杂了，能不能简单点？"
+        },
+        {
+          "role": "user",
+          "content": "不对，我说的不是这个页面"
+        },
+        {
+          "role": "user",
+          "content": "继续"
+        }
+      ]
+    },
+    {
+      "name": "human-timeline-group",
+      "expect": "chat",
+      "why": "真人需求 + 只有一条短句追问（带问号），软命中必须被真人保护拉回 chat",
+      "source": "claude-code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "目标：我想把首页的时间线改成按天分组，并且每个分组可以折叠。\n\n范围：\n- 首页 `src/renderer/app.js` 的 renderHome\n- 样式 `src/renderer/style.css`\n这个改动不急，你先给我一个方案，别直接改代码。我想先看看改完大概长什么样，再决定要不要做。另外折叠状态要不要记住？我倾向记住，用 localStorage 就行，和现在的记录页排序方式一样的做法。\n\n分组标题就用「今天」「昨天」「更早」这种，不要具体日期，看起来清爽一点。折叠的时候组头那一条要留着，别整组消失，不然我会以为数据丢了。每组默认展开，记住的折叠状态在新会话进来时不要被重置。"
+        },
+        {
+          "role": "assistant",
+          "content": "我先出一个不改代码的方案，说明分组规则与折叠状态存储。"
+        },
+        {
+          "role": "user",
+          "content": "嗯，先这样"
+        },
+        {
+          "role": "user",
+          "content": "那个分组标题能不能也显示条数？"
+        },
+        {
+          "role": "user",
+          "content": "继续"
+        }
+      ]
+    }
+  ]
+}

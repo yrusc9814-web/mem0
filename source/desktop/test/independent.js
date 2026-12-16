@@ -5659,10 +5659,13 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
-  // 2l. T9a-1 会话分类：agent_task / trivial / chat
+  // 2l. T9a-1 / T10-1 会话分类：agent_task / trivial / chat
   // =====================================================================
   {
-    const { classifyConversation, isFollowupSubstantive, scoreFirstMessage } = require(path.join(ROOT, 'src/main/classify'));
+    const {
+      classifyConversation, isFollowupSubstantive, scoreFirstMessage,
+      isMachineAuthored, isHumanShortFollowup, CLASSIFY_RULES_VERSION, normalizeConstraintText,
+    } = require(path.join(ROOT, 'src/main/classify'));
     // 按需补足正文到 ≥300 字，只追加中性说明，保持首条既有特征原样
     const pad = (text, n = 320) => {
       let s = String(text);
@@ -5750,7 +5753,9 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(classifyConversation(first('这是一段普通需求描述，需要实现一个列表页。'.repeat(20))).kind, 'chat');
       const short = '任务编号：T-9\n目标：小任务\n范围：无\n验收标准：通过\n仅限工作区';
       assert.ok([...short].length < 300);
-      assert.equal(scoreFirstMessage(short).hard, true, '工单特征本身满足硬工单计分');
+      // T10：硬工单加了「首条 ≥300 字」门槛，不足 300 字时即使工单特征齐全也不再算硬工单
+      assert.equal(scoreFirstMessage(short).hard, false, '正文不足 300 字不算硬工单');
+      assert.equal(scoreFirstMessage(short).fieldCount, 4, '工单字段仍照常计分');
       assert.equal(classifyConversation(first(short)).kind, 'chat', '但正文不足 300 字仍不算 agent_task');
     });
 
@@ -5804,6 +5809,80 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(isFollowupSubstantive('请把这段代码的边界条件、异常路径和并发行为都解释一遍'), true);
       assert.equal(isFollowupSubstantive('`继续`'), false, '去掉反引号包裹内容后为空，按短附和');
       assert.equal(isFollowupSubstantive('`继续` 这段代码）'), false, '剩余不足 25 字且无问号/追问词，按短附和');
+    });
+
+    await t('2l classify', 'T10 回归样本：test/fixtures/agent-task-samples.json 逐条断言（4 条执行记录 + 7 条真人反例）', () => {
+      const pack = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/agent-task-samples.json'), 'utf8'));
+      assert.ok(Array.isArray(pack.samples) && pack.samples.length >= 10, '样本数');
+      assert.ok(pack.samples.filter((s) => s.expect === 'chat').length >= 6, '真人反例至少 6 条');
+      assert.ok(pack.samples.filter((s) => s.expect === 'agent_task').length >= 3, '执行记录样本至少 3 条');
+      for (const s of pack.samples) {
+        const r = classifyConversation(s.messages, { source: s.source || '', strippedBlocks: 0 });
+        assert.equal(r.kind, s.expect, `${s.name}（${s.why}）期望 ${s.expect}，实际 ${r.kind}`);
+      }
+    });
+
+    await t('2l classify', 'T10 约束词改正则：反引号/** 不再打断匹配，「、」「或」可连接多条命令', () => {
+      for (const text of [
+        '不要执行 `git commit`、`git reset` 或 `git push`',
+        '（不 `push`）',
+        '**严禁触碰或越界**',
+        '可只读参考仓库外的文档',
+        '明确不做（严禁触碰或越界）',
+        '工作目录与唯一 Git 仓库',
+        '落盘位置固定',
+        '前置强约束（必读）',
+        'tasks/RULES.md 里的规则',
+        'Gate 2 独立复核',
+        '阶段 commit 只到本地',
+        '验收人：主会话',
+      ]) assert.equal(scoreFirstMessage(`任务编号：T-1\n目标：做一件事\n${text}`).constraint, true, text);
+      assert.equal(scoreFirstMessage('请不要修改任何原始会话文件，也不要新增依赖').constraint, false, '「不要修改」不是 git 约束');
+      assert.equal(normalizeConstraintText('**不 `push`**'), '不 push');
+      assert.equal(CLASSIFY_RULES_VERSION, 2);
+    });
+
+    await t('2l classify', 'T10 机器味：工单字段 / [MAJOR-x] / 列表+代码 / 行号 / 小标题 / 报告词；真人短句不是机器味', () => {
+      for (const text of [
+        '目标：改一处\n范围：只改一个文件',
+        '修复清单：\n[MAJOR-1] key 缺失\n[MINOR-2] 文案错字',
+        '请处理：\n- `src/a.js` 的 retry()\n- `src/b.js` 的 timeout()\n- `src/c.js` 的 abort()',
+        `${'说明文字。'.repeat(40)}请对照 L3980-3990 修改。`,
+        `## 审核结论\n${'通过。'.repeat(80)}\n## 复核结果\n${'其余通过。'.repeat(20)}`,
+        `${'这次修复的说明写在这里，包含改动范围与验证方式，'.repeat(6)}交付物已放在 outputs 目录。`,
+      ]) assert.equal(isMachineAuthored(text), true, text.slice(0, 24));
+      for (const text of ['为什么这里还报错？', '改成蓝色吧', '不对，我说的是登录页', '你把这段代码的边界条件和异常路径都解释一遍']) {
+        assert.equal(isMachineAuthored(text), false, text);
+      }
+      assert.equal(isHumanShortFollowup('为什么这里还报错？'), true);
+      assert.equal(isHumanShortFollowup('改成蓝色吧'), false, '没有问号也没有追问词，不算短句追问');
+      assert.equal(isHumanShortFollowup(`${'为什么'.repeat(30)}？`), false, '≥80 字不算短句');
+    });
+
+    await t('2l classify', 'T10 软命中：1 条真人实质不再回 chat，≥2 条才回；短句追问一律回 chat；续跑不影响', () => {
+      const soft = pad('目标：把登录页改成品牌蓝。\n范围：只改登录页与主题变量。');
+      assert.equal(scoreFirstMessage(soft).hard, false);
+      assert.equal(classifyConversation(first(soft)).kind, 'agent_task', '无后续时软命中仍是执行记录');
+      assert.equal(classifyConversation(withFollowups(soft, '为什么这里还报错？')).kind, 'chat', '短句真人追问保护');
+      assert.equal(classifyConversation(withFollowups(soft, '请把这段代码的边界条件、异常路径和并发行为都解释一遍')).kind, 'agent_task', '单条长真人消息不再让软命中回 chat');
+      assert.equal(classifyConversation(withFollowups(soft, '请把这段代码的边界条件、异常路径和并发行为都解释一遍', '那断网了怎么办？')).kind, 'chat', '2 条真人实质 → chat');
+      assert.equal(classifyConversation(withFollowups(soft, '继续', '继续执行')).kind, 'agent_task', '续跑不影响判定');
+    });
+
+    await t('2l classify', 'T10 硬工单：机器清单不算真人实质，真人 2 条但占比 <50% 仍是执行记录', () => {
+      const m = '修复清单：\n[MAJOR-1] `src/a.js` 的 retry()\n[MAJOR-2] `src/b.js` 的 timeout()\n[MAJOR-3] `src/c.js` 的 abort()';
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？')).kind, 'chat', '2 条真人实质且占 100%');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', m, m, m, '那 Windows 下权限怎么处理？', m)).kind, 'agent_task', '真人 2/6 = 33% < 50%');
+    });
+
+    await t('2l classify', 'T10 全程机器对话兜底：首条只 1 分 + 后续 ≥2 条且 ≥80% 机器味、真人实质 0 条', () => {
+      const one = pad('目标：排查漏抓原因，把结论写成报告，样例放进测试夹具，别靠人工点。');
+      const m = '## 排查结果\n- [MAJOR-1] `classify.js` 约束词是死字面量\n- [MAJOR-2] 后续长消息被当成真人实质\n- [MINOR-1] 门槛太高';
+      assert.equal(scoreFirstMessage(one).score, 1);
+      assert.equal(classifyConversation(first(one)).kind, 'chat', '只有 1 分、无后续 → chat');
+      assert.equal(classifyConversation(withFollowups(one, m, m)).kind, 'agent_task', '后续全是机器清单 → 兜底');
+      assert.equal(classifyConversation(withFollowups(one, m)).kind, 'chat', '兜底要求后续 ≥2 条');
+      assert.equal(classifyConversation(withFollowups(one, m, '为什么这里还报错？')).kind, 'chat', '有真人实质不兜底');
     });
   }
 
