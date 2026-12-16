@@ -1436,6 +1436,12 @@
     if (b) { b.scrollIntoView({ block: 'center' }); b.focus({ preventScroll: true }); }
   }
 
+  /** T10-2：记录页状态条 / 重判提示点进来：切到设置页并直接打开现有清理预览 */
+  async function openAgentTaskCleanup() {
+    show('settings');
+    await openCleanupPreview();
+  }
+
   function renderSettingsAi() {
     const box = $('#settings-ai');
     if (!box || !state) return;
@@ -1649,6 +1655,7 @@
     listCount,
     detailParts,
     jumpToCleanup,
+    openAgentTaskCleanup,
     renderMemory,
     renderAll: renderExtAll,
     openMemory,

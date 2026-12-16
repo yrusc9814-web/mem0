@@ -358,9 +358,19 @@ function listStatusBar(counts) {
       } }, recordsShowTrivial ? '隐藏' : '显示')));
   }
   if (agent) {
-    parts.push(h('span', { class: 'lsb-part' },
-      h('span', {}, `${nf.format(agent)} 条执行记录待清理`),
-      h('button', { class: 'lsb-btn', type: 'button', onclick: () => { const x = ext(); if (x && x.jumpToCleanup) x.jumpToCleanup(); } }, '去清理')));
+    // T10-2：状态条本身可点，直接打开现有清理预览（memory.js 没挂上时退回设置页入口）
+    const openCleanup = () => {
+      const x = ext();
+      if (x && x.openAgentTaskCleanup) x.openAgentTaskCleanup();
+      else if (x && x.jumpToCleanup) x.jumpToCleanup();
+    };
+    parts.push(h('span', {
+      class: 'lsb-part lsb-click', role: 'button', tabindex: '0', title: '打开清理预览',
+      onclick: openCleanup,
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCleanup(); } },
+    },
+    h('span', {}, `${nf.format(agent)} 条执行记录待清理`),
+    h('button', { class: 'lsb-btn', type: 'button', onclick: openCleanup }, '去清理')));
   }
   return h('div', { class: 'list-status-bar' }, ...parts);
 }
@@ -842,14 +852,38 @@ $('#btn-copy-mcp-url').addEventListener('click', async (e) => {
 // ---------- 设置 ----------
 /** 轻提示：沿用记忆页 .toast 样式（设置页在 memory.js 闭包之外，这里单独实现一份） */
 let toastTimer = null;
-function toast(msg) {
-  const old = document.querySelector('.toast');
-  if (old) old.remove();
+let toastEl = null;
+/** 关掉当前轻提示（记录元素本身，不依赖 querySelector，重建/销毁时都不会漏） */
+function dropToast() {
   clearTimeout(toastTimer);
-  const el = h('div', { class: 'toast', role: 'status' }, h('span', {}, msg));
-  document.body.append(el);
-  toastTimer = setTimeout(() => el.remove(), 2200);
+  if (toastEl) { toastEl.remove(); toastEl = null; }
 }
+function toast(msg) {
+  dropToast();
+  const el = h('div', { class: 'toast', role: 'status' }, h('span', {}, msg));
+  toastEl = el;
+  document.body.append(el);
+  toastTimer = setTimeout(() => { if (toastEl === el) toastEl = null; el.remove(); }, 2200);
+}
+
+/**
+ * T10-2：重判后首次发现待清理执行记录时提示一次（同一规则版本主进程只推一次）。
+ * 点击整条 toast 直接打开清理预览（预览 → 备份 → 删除，与设置页同一流程）。
+ */
+function toastAgentTaskNotice(p) {
+  const n = Math.max(0, Number(p && p.agentTask) || 0);
+  const x = ext();
+  if (!n || !x || !x.openAgentTaskCleanup) return;
+  dropToast();
+  const open = () => { dropToast(); x.openAgentTaskCleanup(); };
+  const el = h('div', { class: 'toast toast-click', role: 'status', title: '打开清理预览', onclick: open },
+    h('span', {}, `发现 ${nf.format(n)} 条 AI 执行记录，可一键清理`),
+    h('span', { class: 'toast-go' }, '去清理'));
+  toastEl = el;
+  document.body.append(el);
+  toastTimer = setTimeout(() => { if (toastEl === el) toastEl = null; el.remove(); }, 6000);
+}
+if (mem0.onClassifyNotice) mem0.onClassifyNotice((p) => toastAgentTaskNotice(p));
 
 // 开机自动启动（AC1.4）：仅 Windows（state.autoLaunch.supported === true）渲染，非 Windows 完全不渲染该行
 const AUTOLAUNCH_DESC = '开机后静默驻留托盘，自动备份对话并运行本地 MCP 服务';

@@ -8,13 +8,17 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyConversation, isFollowupSubstantive, isWebSource } = require('./classify');
+const { classifyConversation, isFollowupSubstantive, isWebSource, CLASSIFY_RULES_VERSION } = require('./classify');
 const { primaryTagOf } = require('./pitfall');
 const { dataDir } = require('./paths');
 
 const SCHEMA_VERSION = 2;
 /** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
 const SKIP_AGENT_TASKS_KV = 'skip_agent_tasks';
+/** T10-2：已入库会话用过的判定规则版本（kv，无记录视为 0） */
+const CLASSIFY_VERSION_KV = 'classify_rules_version';
+/** T10-2：上一次弹过「发现 N 条执行记录」提示的规则版本（同一版本只提示一次） */
+const CLASSIFY_NOTICE_KV = 'classify_notice_version';
 /** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
 const AI_MAX_FAILS = 3;
 /** 跨设备记忆包格式版本（SPEC 2.2 第 4 点） */
@@ -731,6 +735,97 @@ class Store {
       });
     }
     return out;
+  }
+
+  // ---------- T10-2：已入库会话按新规则重判（只改标记，不删除） ----------
+  /** 已写入的判定规则版本（kv 无记录视为 0 = 从没重判过） */
+  getClassifyRulesVersion() {
+    const v = Number(this.getKv(CLASSIFY_VERSION_KV));
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  needsClassifyRecheck() {
+    return this.getClassifyRulesVersion() < CLASSIFY_RULES_VERSION;
+  }
+
+  /** 当前待清理候选数（ai_kind='agent_task'，与记录页状态条同一个口径） */
+  countAgentTaskCandidates() {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE COALESCE(ai_kind, 'chat') = 'agent_task'").get();
+    return Number(row && row.n) || 0;
+  }
+
+  /**
+   * 按当前规则重判已入库的 chat 会话。只改 ai_kind 标记（agent_task = 清理候选），绝不删除：
+   * - 排除任一锁定（用户手动改过标题 / 归属 / 摘要）与 skipped_conversations 里的 id（含 restored）；
+   * - trivial / agent_task 都推进整理水位，与采集时的状态机保持一致；
+   * - 每批 ≤ batchSize（默认 200）后让出一次事件循环，不阻塞界面；
+   * - 全部跑完才写入 kv 版本号；中途退出（没写版本）下次启动会重跑，重复标记无副作用。
+   * 返回 { ran, version, scanned, agentTask, trivial, notice }。
+   */
+  async reclassifyStoredConversations({ batchSize = 200, onBatch = null } = {}) {
+    const version = CLASSIFY_RULES_VERSION;
+    if (!this.needsClassifyRecheck()) {
+      return { ran: false, version, scanned: 0, markedAgent: 0, markedTrivial: 0, agentTask: 0, notice: false };
+    }
+    // 用户关掉了「不抓取 AI 执行记录」：此时不应把会话标成执行记录，等重新开启时再跑
+    if (!this.getSkipAgentTasksEnabled()) {
+      return { ran: false, version, reason: 'disabled', scanned: 0, markedAgent: 0, markedTrivial: 0, agentTask: 0, notice: false };
+    }
+    const size = Math.max(1, Math.min(Math.trunc(Number(batchSize) || 200), 200));
+    const rows = this.db.prepare(`SELECT c.id, c.source, c.stripped_blocks
+      FROM conversations c
+      WHERE COALESCE(c.ai_kind, 'chat') = 'chat'
+        AND c.title_locked = 0 AND c.project_locked = 0 AND c.summary_locked = 0
+        AND NOT EXISTS (SELECT 1 FROM skipped_conversations s WHERE s.id = c.id)
+      ORDER BY c.updated_at DESC, c.id ASC`).all();
+    const msgStmt = this.db.prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq');
+    const cntStmt = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?');
+    const setAgent = this.db.prepare(`UPDATE conversations SET ai_kind = 'agent_task',
+      ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?) WHERE id = ?`);
+    const setTrivial = this.db.prepare(`UPDATE conversations SET ai_kind = 'trivial',
+      ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?), ai_organized_at = COALESCE(ai_organized_at, ?),
+      ai_fail_count = 0 WHERE id = ?`);
+    let scanned = 0;
+    let markedAgent = 0;
+    let markedTrivial = 0;
+    for (let i = 0; i < rows.length; i += size) {
+      const batch = rows.slice(i, i + size);
+      const nextAgent = [];
+      const nextTrivial = [];
+      for (const row of batch) {
+        scanned++;
+        let kind = 'chat';
+        try {
+          const messages = msgStmt.all(row.id)
+            .map((m) => ({ role: m.role, content: String(m.content == null ? '' : m.content) }));
+          kind = classifyConversation(messages, {
+            source: row.source,
+            strippedBlocks: Number(row.stripped_blocks) || 0,
+          }).kind;
+        } catch {
+          kind = 'chat'; // 单条数据异常不影响整轮重判
+        }
+        if (kind === 'agent_task') nextAgent.push(row.id);
+        else if (kind === 'trivial') nextTrivial.push(row.id);
+      }
+      if (nextAgent.length || nextTrivial.length) {
+        this.tx(() => {
+          for (const id of nextAgent) setAgent.run(Number(cntStmt.get(id).n) || 0, id);
+          for (const id of nextTrivial) setTrivial.run(Number(cntStmt.get(id).n) || 0, Date.now(), id);
+        });
+        markedAgent += nextAgent.length;
+        markedTrivial += nextTrivial.length;
+      }
+      if (typeof onBatch === 'function') onBatch(batch.length, i / size);
+      // 让出事件循环：界面不因为重判卡住（最后一批之后不用让）
+      if (i + size < rows.length) await new Promise((r) => setImmediate(r));
+    }
+    this.setKv(CLASSIFY_VERSION_KV, String(version));
+    const agentTask = this.countAgentTaskCandidates();
+    // 同一版本只提示一次；N=0 不提示也不记版本，之后出现了仍会提示
+    const notice = agentTask > 0 && Number(this.getKv(CLASSIFY_NOTICE_KV) || 0) !== version;
+    if (notice) this.setKv(CLASSIFY_NOTICE_KV, String(version));
+    return { ran: true, version, scanned, markedAgent, markedTrivial, agentTask, notice };
   }
 
   /**

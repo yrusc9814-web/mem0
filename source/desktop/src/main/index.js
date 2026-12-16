@@ -233,6 +233,23 @@ function fullState() {
   };
 }
 
+/**
+ * T10-2：后台按当前规则重判已入库会话（只改 ai_kind 标记，不删除）。
+ * 同一规则版本只跑一次；重判期间 store 内部分批让出事件循环，不阻塞界面。
+ * 跑完推一次状态；首次出现待清理候选时再推一次 classify-notice（渲染层弹一次 toast）。
+ */
+async function reclassifyInBackground() {
+  if (!store || quitting) return null;
+  const r = await store.reclassifyStoredConversations({ batchSize: 200 });
+  if (!r || !r.ran) return r;
+  if (r.markedAgent || r.markedTrivial) {
+    push('changed', fullState());
+    pushTray();
+  }
+  if (r.notice) push('classify-notice', { version: r.version, agentTask: r.agentTask });
+  return r;
+}
+
 function registerIpc() {
   // 所有 IPC 只接受来自本应用页面的调用
   const guard = (fn) => (event, ...args) => {
@@ -379,6 +396,8 @@ function registerIpc() {
   // T9a：不抓取 AI 执行记录开关、清理预览/执行、已跳过列表
   ipcMain.handle('setSkipAgentLogs', guard((enabled) => {
     store.setSkipAgentTasksEnabled(!!enabled);
+    // 重新开启「不抓取 AI 执行记录」：按当前规则补跑一次重判（后台，不阻塞返回）
+    if (enabled) reclassifyInBackground().catch((e) => console.error('[classify] recheck', e));
     const state = fullState();
     push('changed', state);
     return state;
@@ -712,6 +731,8 @@ async function boot() {
     startServices(saved, changed).catch((e) => console.error('[boot] services', e));
     ingestor.once('scanned', (r) => bootLog(`first scan done (${r.changed} changed, ${r.ms}ms)`));
     setTimeout(() => { if (!quitting) { bootLog('first scan start'); ingestor.start(); } }, FIRST_SCAN_DELAY_MS);
+    // T10-2：等窗口与首轮扫描起步后，再按当前规则重判旧会话（后台，只改标记不删除）
+    setTimeout(() => { reclassifyInBackground().catch((e) => console.error('[classify] recheck', e)); }, FIRST_SCAN_DELAY_MS + 800);
   };
   if (hiddenStart) {
     // 没有窗口可等：托盘建好后立刻启动 MCP、插件桥与首轮备份扫描

@@ -445,7 +445,10 @@ function runAppRenderer() {
     listPitfallBackups: async () => [],
     restorePitfallBackup: async () => { calls.pitfallRestore++; return { ok: false, canceled: true }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
+    // T10-2：重判后的一次性提示订阅（测试里按需触发 subs.classifyNotice）
+    onClassifyNotice: (fn) => { subs.classifyNotice = fn; },
   };
+  const subs = {};
   const storage = new Map();
   const localStorage = {
     getItem: (k) => (storage.has(String(k)) ? storage.get(String(k)) : null),
@@ -474,7 +477,7 @@ function runAppRenderer() {
   const all = (n, out = []) => { out.push(n); for (const c of n.children) if (c instanceof El) all(c, out); return out; };
   const byClass = (root, cls) => all(root).filter((n) => n._cls && n._cls.has(cls));
   const plain = (x) => JSON.parse(JSON.stringify(x)); // vm 里创建的对象原型不同，比较前转成普通对象
-  return { el, calls, ctx, ev, setState, text, all, byClass, plain };
+  return { el, calls, ctx, ev, setState, text, all, byClass, plain, subs };
 }
 
 
@@ -2937,7 +2940,7 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.deepEqual(A.calls.restoreSkipped, ['s-web']);
   });
 
-  await test('记录页状态条：默认隐藏短会话；显示/隐藏切换 aiKind；执行记录「去清理」跳设置', async () => {
+  await test('记录页状态条：默认隐藏短会话；显示/隐藏切换 aiKind；执行记录「去清理」/ 状态条打开清理预览', async () => {
     const listCalls = [];
     const row = (id, source, title) => ({
       id, source, title, updated_at: 1_800_000_000_000, created_at: 1_799_000_000_000,
@@ -2964,12 +2967,33 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.ok(A.text(bar).includes('已显示 3 条短会话'), A.text(bar));
     const hideBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '隐藏');
     assert.ok(hideBtn);
-    let jumped = 0;
-    A.ctx.window.mem0Ext.jumpToCleanup = () => { jumped++; };
+    // T10-2：行为变更——「去清理」与状态条本身都直接打开清理预览（不再是只跳设置页）
+    A.calls.previewCleanup = 0;
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return [{
+      id: 'at1', source: 'dimcode', title: '执行记录', firstLine: '首句', messageCount: 3, projectId: null, updatedAt: 1_800_000_000_000,
+    }]; };
     const goBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '去清理');
     assert.ok(goBtn);
     await goBtn.click();
-    assert.equal(jumped, 1, '去清理应跳到设置页清理按钮');
+    await tick2();
+    assert.equal(A.calls.previewCleanup, 1, '去清理直接打开清理预览');
+    assert.ok(A.byClass(t9aBox(), 'archive-settle-box').length, '设置页出现清理预览');
+    A.ev("window.mem0Ext.renderAll()");
+    const closePreview = async () => {
+      const box = A.byClass(t9aBox(), 'archive-settle-box')[0];
+      const cancel = box ? A.all(box).find((b) => b.tag === 'button' && A.text(b) === '取消') : null;
+      if (cancel) { await cancel.click(); await tick2(); }
+    };
+    await closePreview();
+    A.calls.previewCleanup = 0;
+    await A.ctx.renderList();
+    await tick2();
+    bar = A.byClass(A.el('list'), 'list-status-bar')[0];
+    const clickable = A.all(bar).find((n) => (n.className || '').includes('lsb-click'));
+    assert.ok(clickable, '执行记录状态条本身应可点');
+    await clickable.click();
+    await tick2();
+    assert.equal(A.calls.previewCleanup, 1, '点状态条同样打开清理预览');
     // 0/0 不渲染状态条
     A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 0, agentTask: 0 });
     await A.ctx.renderList();
@@ -2978,6 +3002,30 @@ const W = PANEL_WIDTH + INSET * 2;
     const css = read('src/renderer/memory-clean.css');
     assert.match(css, /\.list-status-bar \{[^}]*background:\s*var\(--surface\)/);
     assert.match(css, /\.lsb-btn \{[^}]*color:\s*var\(--accent\)/);
+  });
+
+  await test('T10-2 提示：重判后首次出现 N>0 弹一次可点击 toast，点 toast 直接打开清理预览', async () => {
+    A.calls.previewCleanup = 0;
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return []; };
+    {
+      const box = A.byClass(t9aBox(), 'archive-settle-box')[0];
+      const cancel = box ? A.all(box).find((b) => b.tag === 'button' && A.text(b) === '取消') : null;
+      if (cancel) { await cancel.click(); await tick2(); }
+    }
+    assert.equal(typeof A.subs.classifyNotice, 'function', 'app.js 应订阅 classify-notice');
+    A.subs.classifyNotice({ version: 2, agentTask: 5 });
+    await tick2();
+    const toast = A.byClass(A.ctx.document.body, 'toast').find((n) => A.text(n).includes('发现 5 条 AI 执行记录，可一键清理'));
+    assert.ok(toast, '应弹提示');
+    assert.ok((toast.className || '').includes('toast-click'), 'toast 可点击');
+    await toast.click();
+    await tick2();
+    assert.equal(A.calls.previewCleanup, 1, '点 toast 打开清理预览');
+    A.subs.classifyNotice({ version: 2, agentTask: 0 });
+    await tick2();
+    assert.ok(!A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('可一键清理')), 'N=0 不弹');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.toast-click \{ cursor: pointer; \}/);
   });
 
   // ======================================================================

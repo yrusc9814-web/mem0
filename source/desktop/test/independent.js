@@ -6669,6 +6669,112 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2r. T10-2 已入库会话按新规则重判（只改标记，不删除）
+  // =====================================================================
+  {
+    const pack = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/agent-task-samples.json'), 'utf8'));
+    const sample = (name) => pack.samples.find((s) => s.name === name);
+    const kindOf = (s, id) => s.db.prepare('SELECT COALESCE(ai_kind, \'chat\') AS k FROM conversations WHERE id = ?').get(id).k;
+    /** 老版本库：全部按 chat 入库（关闭采集拦截后 upsert），再清掉版本号 */
+    const oldStore = () => {
+      const s = freshStore();
+      s.setSkipAgentTasksEnabled(false);
+      const ids = {};
+      pack.samples.forEach((x, i) => {
+        const c = s.upsertConversation({
+          source: x.source || 'claude-code', externalId: `t10-${x.name}`, ingestMethod: 'local',
+          title: x.name, updatedAt: 1_800_002_000_000 - i * 1000, messages: x.messages,
+        });
+        ids[x.name] = c.id;
+      });
+      s.setSkipAgentTasksEnabled(true);
+      s.db.prepare("DELETE FROM kv WHERE k = 'classify_rules_version'").run();
+      return { s, ids };
+    };
+
+    await t('2r 重判', '旧版本库：T-005/T-006 型变 agent_task 候选，真人反例不变；锁定与 restored 不动；版本写入后不再跑', async () => {
+      const { s, ids } = oldStore();
+      for (const id of Object.values(ids)) assert.equal(kindOf(s, id), 'chat', '老库一律 chat');
+      // 手动改过标题（title_locked）的会话不重判
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(ids['t005-van278-dimcode']);
+      // 用户手动恢复过（skipped.reason = restored）的会话不重判
+      s._writeSkippedRow({ id: ids['t006-m4-dimcode'], source: 'dimcode', reason: 'restored' });
+      assert.equal(s.getClassifyRulesVersion(), 0);
+      assert.equal(s.needsClassifyRecheck(), true);
+
+      const r = await s.reclassifyStoredConversations();
+      assert.equal(r.ran, true);
+      assert.equal(r.version, 2);
+      assert.equal(r.scanned, pack.samples.length - 2, '锁定与 restored 不参与重判');
+      assert.equal(kindOf(s, ids['t005-van278-dimcode']), 'chat', '锁定会话不动');
+      assert.equal(kindOf(s, ids['t006-m4-dimcode']), 'chat', 'restored 会话不动');
+      for (const x of pack.samples) {
+        if (x.name === 't005-van278-dimcode' || x.name === 't006-m4-dimcode') continue;
+        assert.equal(kindOf(s, ids[x.name]), x.expect, `${x.name} 重判结果`);
+      }
+      assert.equal(r.agentTask, 2, '待清理候选数 = 其余 2 条执行记录样本');
+      assert.equal(r.notice, true, '首次出现候选 → 提示一次');
+      assert.equal(s.getClassifyRulesVersion(), 2);
+      // 已经跑完：同一版本再启动不会重跑
+      const again = await s.reclassifyStoredConversations();
+      assert.equal(again.ran, false);
+      assert.equal(again.notice, false);
+      // 版本回退后再跑一次：候选数仍 >0，但同一版本已经提示过 → 不再弹
+      s.setKv('classify_rules_version', '1');
+      const rerun = await s.reclassifyStoredConversations();
+      assert.equal(rerun.ran, true);
+      assert.equal(rerun.notice, false, '同一版本只提示一次');
+      s.close();
+    });
+
+    await t('2r 重判', 'trivial：只改标记并推进水位/记账已整理，不删除；批量上限与让出事件循环', async () => {
+      const { s, ids } = oldStore();
+      const triv = s.upsertConversation({
+        source: 'codex', externalId: 't10-trivial', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }],
+      });
+      const sizes = [];
+      const p = s.reclassifyStoredConversations({ batchSize: 2, onBatch: (n) => sizes.push(n) });
+      // 同步段只处理首批（最多 batchSize 条）后就让出，不等全部跑完
+      const partial = pack.samples.filter((x) => kindOf(s, ids[x.name]) === 'agent_task').length;
+      const r = await p;
+      assert.equal(r.ran, true);
+      assert.ok(sizes.length >= 2, '按批处理');
+      for (const n of sizes) assert.ok(n <= 2 && n <= 200, '每批 ≤ batchSize 且 ≤200');
+      assert.ok(partial < 4, '调用后同步段不应一次跑完所有候选（证明分批让出）');
+      assert.equal(kindOf(s, triv.id), 'trivial', '极短寒暄只改标记');
+      const row = s.db.prepare('SELECT ai_msg_watermark, ai_organized_at FROM conversations WHERE id = ?').get(triv.id);
+      assert.equal(row.ai_msg_watermark, 2, '水位推进到当前消息数');
+      assert.ok(row.ai_organized_at > 0, '标记已整理');
+      assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM conversations').get().n, pack.samples.length + 1, '不删除任何会话');
+      s.close();
+    });
+
+    await t('2r 重判', '关闭「不抓取 AI 执行记录」时不重判、不写版本；重新开启后补跑', async () => {
+      const { s, ids } = oldStore();
+      s.setSkipAgentTasksEnabled(false);
+      const r = await s.reclassifyStoredConversations();
+      assert.equal(r.ran, false);
+      assert.equal(r.reason, 'disabled');
+      assert.equal(s.getClassifyRulesVersion(), 0, '没跑就不写版本');
+      assert.equal(kindOf(s, ids['glint-tm4b1-role']), 'chat');
+      s.setSkipAgentTasksEnabled(true);
+      const r2 = await s.reclassifyStoredConversations();
+      assert.equal(r2.ran, true);
+      assert.equal(kindOf(s, ids['glint-tm4b1-role']), 'agent_task');
+      s.close();
+    });
+
+    await t('2r 重判', 'index.js：启动后台重判并推 changed / classify-notice；开关重新开启时补跑', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      assert.match(src, /reclassifyStoredConversations\(\{ batchSize: 200 \}\)/);
+      assert.match(src, /push\('classify-notice', \{ version: r\.version, agentTask: r\.agentTask \}\)/);
+      assert.match(src, /if \(enabled\) reclassifyInBackground\(\)/);
+      assert.match(src, /FIRST_SCAN_DELAY_MS \+ 800/);
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {

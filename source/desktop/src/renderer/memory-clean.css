@@ -325,6 +325,10 @@
 .mcp-tool-name { font-family: var(--font-mono); font-size: 12.5px; color: var(--accent); background: var(--accent-soft); padding: 1px 7px; border-radius: 5px; margin-right: 6px; }
 .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 90; padding: 8px 16px; border-radius: 99px; background: var(--text); color: var(--bg); font-size: 13px; font-weight: 500; box-shadow: var(--pop-shadow); pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; }
 .toast-undo { border: 0; background: rgba(255,255,255,.16); color: inherit; padding: 2px 9px; border-radius: 99px; font-size: 12px; font-weight: 600; cursor: pointer; }
+/* T10-2：可点击 toast（重判后首次发现执行记录） */
+.toast-click { cursor: pointer; }
+.toast-click:hover { opacity: .92; }
+.toast-go { font-weight: 600; text-decoration: underline; }
 :root[data-theme=dark] .toast-undo { background: rgba(0,0,0,.22); }
 .toast-undo:hover { opacity: .88; }
 
@@ -378,6 +382,10 @@
 .lsb-part { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .lsb-btn { border: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; padding: 0 2px; }
 .lsb-btn:hover { text-decoration: underline; }
+/* T10-2：执行记录状态条整条可点（打开清理预览） */
+.lsb-click { border-radius: 7px; cursor: pointer; }
+.lsb-click:hover { color: var(--text); }
+.lsb-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cleanup-row-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .cleanup-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cleanup-row-sub { font-size: 12px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
