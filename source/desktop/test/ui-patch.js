@@ -57,6 +57,68 @@ async function waitFor(cond, timeoutMs = 2000, intervalMs = 10) {
 }
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 
+// ---------- T6：.mi 菜单行结构静态扫描 ----------
+// 菜单行固定 3 个子元素（勾选 / 图标占位 / 文字），必须与 style.css 的 3 列网格一致。
+// 这里不依赖浏览器：扫描所有 `h('button', { class: '... mi ...' }, ...)` 生成点，数顶层子元素个数。
+function matchParenAt(src, start) {
+  let depth = 0; let quote = null; let tpl = 0; let i = start;
+  while (i < src.length) {
+    const c = src[i]; const n = src[i + 1];
+    if (quote) {
+      if (c === '\\') { i += 2; continue; }
+      if (quote === '`' && c === '$' && n === '{') { tpl++; i += 2; continue; }
+      if (quote === '`' && c === '}' && tpl) { tpl--; i++; continue; }
+      if (c === quote && !tpl) quote = null;
+      i++; continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; i++; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+    i++;
+  }
+  return -1;
+}
+function topLevelArgs(src, from, to) {
+  const out = []; let start = from; let depth = 0; let quote = null; let tpl = 0;
+  for (let i = from; i < to; i++) {
+    const c = src[i]; const n = src[i + 1];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (quote === '`' && c === '$' && n === '{') { tpl++; i++; continue; }
+      if (quote === '`' && c === '}' && tpl) { tpl--; continue; }
+      if (c === quote && !tpl) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (c === ',' && depth === 0) { out.push(src.slice(start, i).trim()); start = i + 1; }
+  }
+  const last = src.slice(start, to).trim(); if (last) out.push(last);
+  return out.filter(Boolean);
+}
+function miRowGenerators() {
+  const dir = path.join(ROOT, 'src/renderer');
+  const rows = [];
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    const re = /class\s*:\s*(?:`([^`]*)`|'([^']*)'|"([^"]*)")/g;
+    let m;
+    while ((m = re.exec(src))) {
+      const raw = (m[1] || m[2] || m[3] || '').replace(/\$\{[^}]*\}/g, ' ');
+      if (!raw.split(/\s+/).includes('mi')) continue; // 只认 class="... mi ..."，不认 mi-main
+      const hAt = src.lastIndexOf("h('button'", m.index);
+      if (hAt < 0 || src.slice(hAt, m.index).includes(';')) continue;
+      const open = src.indexOf('(', hAt);
+      const close = matchParenAt(src, open);
+      if (close < 0) continue;
+      const args = topLevelArgs(src, open + 1, close);
+      rows.push({ file: `src/renderer/${f}`, line: src.slice(0, m.index).split('\n').length, children: Math.max(0, args.length - 2) });
+    }
+  }
+  return rows;
+}
+
 // ======================================================================
 // 假 Electron
 // ======================================================================
@@ -339,7 +401,8 @@ function runAppRenderer() {
   doc.createDocumentFragment = () => new El('#fragment');
   doc.addEventListener = () => {};
 
-  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [] };
+  const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], restoreSkipped: [], previewCleanup: 0,
+    pitfallStart: 0, pitfallPause: 0, pitfallResume: 0, pitfallApply: [], pitfallDiscard: [], pitfallApplyAll: [], pitfallState: 0, pitfallRestore: 0 };
   let stateImpl = () => new Promise(() => {}); // 默认不 resolve：模块加载时的 renderAll 不跑
   const mem0 = {
     state: () => stateImpl(), list: async () => [], search: async () => [], read: async () => null,
@@ -364,6 +427,23 @@ function runAppRenderer() {
       const id = String(modelId || input.model || '');
       return { ok: !!id, modelId: id, efforts: id ? resolveEfforts({ modelId: id }) : null, error: id ? '' : '模型名称无效' };
     },
+    // T9a：执行记录开关 / 清理 / 已跳过列表桩（测试按需替换返回值）
+    setSkipAgentLogs: async (enabled) => { calls.skipAgentLogs.push(!!enabled); return stateImpl(); },
+    conversationKindCounts: async () => ({ trivial: 0, agentTask: 0 }),
+    previewAgentTaskCleanup: async () => { calls.previewCleanup++; return []; },
+    cleanupAgentTasks: async (ids) => { calls.cleanupAgentTasks.push(ids.slice()); return { deleted: ids.length, backupFile: 'agent-tasks-test.json', state: await stateImpl() }; },
+    listSkippedConversations: async (opts = {}) => { calls.skippedList.push(opts); return { items: [], total: 0 }; },
+    restoreSkippedConversation: async (id) => { calls.restoreSkipped.push(id); return { restored: 'rescan', state: await stateImpl() }; },
+    // T9b-5：整理旧踩坑库桩（测试按需替换）
+    startPitfallCleanup: async () => { calls.pitfallStart++; return { ok: true, status: 'idle', drafts: [], counts: {}, notes: [] }; },
+    pausePitfallCleanup: async () => { calls.pitfallPause++; return { status: 'paused', drafts: [], counts: {}, notes: [] }; },
+    resumePitfallCleanup: async () => { calls.pitfallResume++; return { status: 'running', drafts: [], counts: {}, notes: [] }; },
+    pitfallCleanupState: async () => { calls.pitfallState++; return { status: 'idle', drafts: [], counts: {}, notes: [] }; },
+    applyPitfallCleanupBatch: async (id) => { calls.pitfallApply.push(id); return { ok: true, preview: { status: 'preview', drafts: [] } }; },
+    discardPitfallCleanupBatch: async (id) => { calls.pitfallDiscard.push(id); return { ok: true, preview: { status: 'preview', drafts: [] } }; },
+    applyAllPitfallCleanup: async (runId) => { calls.pitfallApplyAll.push(runId); return { ok: true, applied: 0, preview: { status: 'preview', drafts: [] } }; },
+    listPitfallBackups: async () => [],
+    restorePitfallBackup: async () => { calls.pitfallRestore++; return { ok: false, canceled: true }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
   };
   const storage = new Map();
@@ -1240,6 +1320,39 @@ const W = PANEL_WIDTH + INSET * 2;
     }
   });
 
+  await test('T6：.mi 菜单行子元素数量与 CSS 网格列数一致（3 列：勾选 / 图标 / 文字）', () => {
+    const style = read('src/renderer/style.css');
+    const clean = read('src/renderer/memory-clean.css');
+    const base = /\.mi\s*\{([^}]*)\}/.exec(style);
+    assert.ok(base, 'style.css 应有 .mi 基础规则');
+    const cols = (() => {
+      const m = /grid-template-columns\s*:\s*([^;}]+)/.exec(base[1]);
+      assert.ok(m, '.mi 必须使用 grid-template-columns');
+      const v = m[1].trim();
+      let depth = 0; let n = 0; let tok = false;
+      for (const c of v) {
+        if (c === '(') depth++; else if (c === ')') depth--;
+        if (/\s/.test(c) && depth === 0) { if (tok) { n++; tok = false; } continue; }
+        tok = true;
+      }
+      return n + (tok ? 1 : 0);
+    })();
+    assert.equal(cols, 3, `.mi 必须是 3 列网格，实际 ${cols}`);
+    // 任何局部选择器都不得再改 .mi 的列数（防止 .ai-model-list .mi 式的局部补丁回归）
+    for (const [f, src] of [['style.css', style], ['memory-clean.css', clean]]) {
+      const ruleRe = /([^{}]+)\{([^}]*)\}/g;
+      let r;
+      while ((r = ruleRe.exec(src))) {
+        const sel = r[1].trim().replace(/\s+/g, ' ');
+        if (!/(^|[\s,>+~])\.mi(?![\w-])/.test(sel) || sel === '.mi') continue;
+        assert.doesNotMatch(r[2], /grid-template-columns/, `${f} 的 ${sel} 不得局部改 .mi 列数`);
+      }
+    }
+    const rows = miRowGenerators();
+    assert.ok(rows.length >= 3, `.mi 生成点扫描结果异常（${rows.length}）`);
+    for (const row of rows) assert.equal(row.children, 3, `${row.file}:${row.line} 的 .mi 行必须固定 3 个子元素（含空 .lg-ico 占位），实际 ${row.children}`);
+  });
+
   // ======================================================================
   section('7 渲染层：退出确认条 + 显示握手（vm 里跑真实 tray.js，最小假 DOM）');
   const R7 = runTrayRenderer();
@@ -1986,6 +2099,141 @@ const W = PANEL_WIDTH + INSET * 2;
     assertNoBadText('推进事项关联会话（0 条）');
   });
 
+  // ---------- T8：结项全选/全不选 + 事项合并到… ----------
+  const openProjectDetail = async (projects, id) => {
+    setFullState({ projects });
+    A.ev(`window.mem0Ext.openMemory({ type: "project", id: ${JSON.stringify(id)} })`);
+    await tick();
+  };
+  const projectHeadBtn = (label) => A.byClass(A.el('mem-track'), 'btn')
+    .find((b) => A.text(b).trim() === label && b.tag === 'button') || null;
+  const openSettle = async (projects) => {
+    await openProjectDetail(projects, 'p1');
+    const settle = projectHeadBtn('结项');
+    assert.ok(settle, '应有「结项」按钮');
+    await settle.click();
+    await tick();
+    const box = A.byClass(A.el('mem-track'), 'archive-settle-box')[0];
+    assert.ok(box, '应渲染结项沉淀弹窗');
+    return box;
+  };
+  const settleToggle = (box) => A.byClass(A.byClass(box, 'settle-hd')[0], 'quiet-btn')[0] || null;
+  const settleChecks = (box) => A.byClass(box, 'import-pv-ck');
+
+  await test('结项弹窗：只有结论时初始按钮为「全不选」，点击后全部取消并变「全选」，再点全部勾选', async () => {
+    const box = await openSettle([projectOf({ decisions: ['结论一', '结论二'], rejected: [] })]);
+    const toggle = settleToggle(box);
+    assert.ok(toggle, '标题行右侧应有全选/全不选按钮');
+    assert.equal(A.text(toggle).trim(), '全不选', '全部已勾 → 全不选');
+    const checks = settleChecks(box);
+    assert.equal(checks.length, 2);
+    assert.ok(checks.every((c) => c.checked), '默认：已拍板结论全部勾选');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全选');
+    assert.ok(checks.every((c) => !c.checked), '点全不选后所有 checkbox 都应取消');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全不选');
+    assert.ok(checks.every((c) => c.checked), '点全选后所有 checkbox 都应勾选');
+    assertNoBadText('结项全选（只有结论）');
+  });
+
+  await test('结项弹窗：有否决项时初始为「全选」；点单条文字或 checkbox 后按钮文案同步', async () => {
+    const box = await openSettle([projectOf({ decisions: ['结论一'], rejected: ['否决方案'] })]);
+    const toggle = settleToggle(box);
+    assert.equal(A.text(toggle).trim(), '全选', '存在未勾选项 → 全选');
+    let checks = settleChecks(box);
+    assert.equal(checks.length, 2);
+    assert.deepEqual(checks.map((c) => !!c.checked), [true, false], '默认：结论勾、已否决不勾');
+    await toggle.click();
+    assert.equal(A.text(toggle).trim(), '全不选');
+    assert.ok(checks.every((c) => c.checked));
+
+    const rows = A.byClass(box, 'settle-row');
+    const firstTxt = A.byClass(rows[0], 'settle-row-txt')[0];
+    await firstTxt.click();
+    assert.equal(A.text(toggle).trim(), '全选', '点文字取消单条后应同步为全选');
+    assert.equal(checks[0].checked, false);
+    assert.equal(checks[1].checked, true);
+
+    checks[0].checked = true; // 模拟用户点勾选框
+    await checks[0].dispatch('change');
+    assert.equal(A.text(toggle).trim(), '全不选', '点 checkbox 重新全勾后应同步为全不选');
+    assert.ok(checks.every((c) => c.checked));
+    assertNoBadText('结项全选（有否决）');
+  });
+
+  await test('结项弹窗：没有结论/否决项时不显示全选按钮', async () => {
+    const box = await openSettle([projectOf({ decisions: [], rejected: [] })]);
+    assert.equal(settleToggle(box), null, 'picks 为空时不显示全选按钮');
+    assert.ok(A.text(box).includes('还没有拍板结论'), '仍应显示空态说明');
+    assert.equal(settleChecks(box).length, 0);
+    assertNoBadText('结项全选（空列表）');
+  });
+
+  await test('推进事项「合并到…」：只列其他未结项事项（按更新时间倒序），确认前算好会话数与结论数', async () => {
+    const source = projectOf({ id: 'p1', name: '源事项', workspace: '/w/source', decisions: ['甲'], updatedAt: 1_700_000_000_000 });
+    const target = projectOf({ id: 'p2', name: '目标事项', workspace: '/w/target', decisions: ['乙。', '甲'], updatedAt: 1_700_000_002_000 });
+    const older = projectOf({ id: 'p3', name: '较早事项', updatedAt: 1_700_000_001_000 });
+    const archived = projectOf({ id: 'p4', name: '已结项事项', archived: true, updatedAt: 1_700_000_003_000 });
+    await openProjectDetail([source, target, older, archived], 'p1');
+    const mergeBtn = projectHeadBtn('合并到…');
+    assert.ok(mergeBtn, '未结项事项应有「合并到…」按钮');
+    // 按钮在「删除」前
+    const headLabels = A.byClass(A.el('mem-track'), 'btn').map((b) => A.text(b).trim());
+    assert.ok(headLabels.indexOf('合并到…') < headLabels.indexOf('删除'), '合并到… 应放在删除前');
+    await mergeBtn.click();
+    const menu = A.byClass(A.el('mem-track'), 'chip-pop')[0];
+    assert.ok(menu, '应弹出目标事项菜单');
+    assert.ok(!A.text(menu).includes('已结项事项'), '已结项事项不得出现在合并目标里');
+    assert.ok(!A.text(menu).includes('源事项'), '不得把自身列为合并目标');
+    const labels = A.byClass(menu, 'mi-label').map((n) => A.text(n).trim());
+    assert.deepEqual(labels, ['目标事项', '较早事项'], '其他未结项事项按更新时间倒序');
+
+    let confirmMsg = '';
+    A.ctx.confirm = (msg) => { confirmMsg = msg; return false; };
+    A.calls.mergeProjects = [];
+    A.ctx.mem0.mergeProjects = async (...args) => { A.calls.mergeProjects.push(args); return null; };
+    A.ctx.mem0.list = async () => [
+      { id: 'c1', source: 'claude-code', title: '会话一', updated_at: 1_700_000_000_000 },
+      { id: 'c2', source: 'codex', title: '会话二', updated_at: 1_700_000_001_000 },
+    ];
+    const targetItem = A.byClass(menu, 'mi').find((b) => A.text(b).includes('目标事项'));
+    await targetItem.click();
+    await waitFor(() => confirmMsg);
+    assert.ok(confirmMsg.includes('把「源事项」合并到「目标事项」？'), confirmMsg);
+    assert.ok(confirmMsg.includes('将迁移 2 个会话、合并 2 条结论'), confirmMsg);
+    assert.ok(confirmMsg.includes('原事项会被删除，操作不可撤销'), confirmMsg);
+    assert.ok(confirmMsg.includes('将保留目标事项的工作区'), '两边 workspace 都非空且不同应额外提示');
+    assert.equal(A.calls.mergeProjects.length, 0, '取消确认后不得调用合并 IPC');
+    assertNoBadText('合并确认弹窗');
+  });
+
+  await test('推进事项「合并到…」：确认后调用 IPC、提示已合并并跳转到目标事项', async () => {
+    const source = projectOf({ id: 'p1', name: '源事项', workspace: '/w/source', decisions: ['甲'], updatedAt: 1_700_000_000_000 });
+    const target = projectOf({ id: 'p2', name: '目标事项', workspace: '/w/target', decisions: ['乙', '甲'], updatedAt: 1_700_000_002_000 });
+    await openProjectDetail([source, target], 'p1');
+    A.ctx.confirm = () => true;
+    A.calls.mergeProjects = [];
+    A.ctx.mem0.list = async () => [{ id: 'c1', source: 'claude-code', title: '会话一', updated_at: 1_700_000_000_000 }];
+    A.ctx.mem0.mergeProjects = async (sourceId, targetId) => {
+      A.calls.mergeProjects.push([sourceId, targetId]);
+      return { project: target, movedConversations: 1, mergedDecisions: 2, state: baseState({ projects: [target] }) };
+    };
+    const mergeBtn = projectHeadBtn('合并到…');
+    await mergeBtn.click();
+    const menu = A.byClass(A.el('mem-track'), 'chip-pop')[0];
+    const targetItem = A.byClass(menu, 'mi').find((b) => A.text(b).includes('目标事项'));
+    await targetItem.click();
+    await waitFor(() => A.calls.mergeProjects.length === 1);
+    assert.deepEqual(A.calls.mergeProjects[0], ['p1', 'p2']);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('已合并到「目标事项」')));
+    await tick();
+    const trackText = A.text(A.el('mem-track'));
+    assert.ok(trackText.includes('目标事项'), '成功后应跳转到目标事项');
+    assert.ok(!trackText.includes('源事项'), '源事项已删除，不应再显示');
+    assertNoBadText('合并成功跳转');
+  });
+
   await test('设置页历史旧会话：count=0 与 37 两侧 data-unorganized 一致、文案/禁用符合规则、无裸文本', async () => {
     for (const n of [0, 37]) {
       setFullState({ ai: { ...baseState().ai, unorganizedCount: n } });
@@ -2557,16 +2805,398 @@ const W = PANEL_WIDTH + INSET * 2;
   });
 
   // ======================================================================
+  section('10g T9a：执行记录开关 / 清理预览 / 已跳过列表 / 记录页状态条（vm 里真实 app.js + memory.js）');
+  const t9aBox = () => A.el('settings-ai');
+  const t9aAll = (cls) => A.byClass(t9aBox(), cls);
+  const skipRow = () => A.all(t9aBox()).find((n) => n.id === 'skip-agent-logs-row') || null;
+  const cleanupBtn = () => A.all(t9aBox()).find((n) => n.id === 'btn-cleanup-agent-tasks') || null;
+  const renderT9a = async (over = {}) => {
+    setFullState({ skipAgentLogs: true, ...over });
+    A.ev('window.mem0Ext.renderAll()');
+    await tick2();
+  };
+  const toastText = () => A.text(A.byClass(A.ctx.document.body, 'toast')[0] || A.ctx.document.createElement('div'));
+
+  await test('设置页：「不抓取 AI 执行记录」开关 + 说明文案，默认开、可切换', async () => {
+    await renderT9a();
+    const row = skipRow();
+    assert.ok(row, '应渲染 #skip-agent-logs-row');
+    const txt = A.text(row);
+    assert.ok(txt.includes('不抓取 AI 执行记录'), txt);
+    assert.ok(txt.includes('AI 写任务单、另一个 AI 执行的对话不再备份；极短的寒暄对话照常备份但不做 AI 整理。'), txt);
+    const input = row.children[1].children[0].children[0];
+    assert.equal(input.attrs.type, 'checkbox');
+    assert.equal(input.checked, true, '默认开启');
+    input.checked = false;
+    await input.dispatch('change', { target: input });
+    assert.deepEqual(A.calls.skipAgentLogs, [false]);
+    await renderT9a({ skipAgentLogs: false });
+    assert.ok(!skipRow().children[1].children[0].children[0].checked, '关闭状态回显');
+  });
+
+  await test('清理预览：N=0 提示「没有找到 AI 执行记录」；有记录时弹预览、可取消勾选、全选/全不选', async () => {
+    A.calls.previewCleanup = 0;
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return []; };
+    await renderT9a();
+    await cleanupBtn().click();
+    await tick2();
+    assert.equal(A.calls.previewCleanup, 1);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('没有找到 AI 执行记录')));
+    assert.equal(t9aAll('archive-settle-box').length, 0, 'N=0 不弹预览');
+
+    const items = [
+      { id: 'a1', source: 'claude-code', title: '执行记录一（很长的标题用来测试省略号）', firstLine: '首句一'.repeat(30), messageCount: 3, projectId: null, updatedAt: 1_800_000_000_000 },
+      { id: 'a2', source: 'chatgpt-web', title: '执行记录二', firstLine: '首句二', messageCount: 5, projectId: 'p1', updatedAt: 1_800_000_100_000 },
+    ];
+    A.ctx.mem0.previewAgentTaskCleanup = async () => { A.calls.previewCleanup++; return items; };
+    await cleanupBtn().click();
+    await waitFor(() => t9aAll('archive-settle-box').length === 1);
+    const box = t9aAll('archive-settle-box')[0];
+    assert.ok(box, '应显示预览框');
+    assert.ok(A.text(box).includes('将删除 2 条'));
+    const rows = A.byClass(box, 'settle-row');
+    assert.equal(rows.length, 2);
+    assert.equal(A.byClass(box, 'cleanup-row-title').length, 2, '标题节点带省略号类');
+    const cks = A.byClass(box, 'import-pv-ck');
+    assert.equal(cks.length, 2);
+    assert.equal(cks.every((x) => x.checked), true, '默认全选');
+    const toggle = A.byClass(box, 'quiet-btn')[0];
+    assert.equal(A.text(toggle), '全不选');
+    await toggle.click();
+    assert.equal(cks.every((x) => !x.checked), true, '全不选');
+    assert.equal(A.text(toggle), '全选');
+    cks[1].checked = true;
+    await cks[1].dispatch('change', { target: cks[1] });
+    assert.equal(A.text(toggle), '全选', '只勾一条时按钮仍为全选');
+    await toggle.click();
+    assert.equal(cks.every((x) => x.checked), true, '再点变全选');
+    // 逐条取消勾选第一条，确认只提交剩下的
+    cks[0].checked = false;
+    await cks[0].dispatch('change', { target: cks[0] });
+    const confirm = A.byClass(box, 'edit-foot')[0].children.find((b) => A.text(b) === '确认清理');
+    await confirm.click();
+    await tick2();
+    assert.deepEqual(A.calls.cleanupAgentTasks[A.calls.cleanupAgentTasks.length - 1], ['a2']);
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('已清理 1 条，备份已保存')));
+    assert.equal(t9aAll('archive-settle-box').length, 0, '确认后关闭预览');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.cleanup-row-title \{[^}]*text-overflow:\s*ellipsis/);
+    assert.match(css, /\.cleanup-ellipsis \{[^}]*text-overflow:\s*ellipsis/);
+  });
+
+  await test('已跳过列表：只显示自动跳过/已清理，标题/来源/首句/时间/原因齐全，可加载更多', async () => {
+    A.calls.skippedList.length = 0;
+    const first = [
+      { id: 's1', source: 'claude-code', title: '自动跳过的执行记录', firstLine: '首句一', reason: 'auto_ingest', skippedAt: 1_800_000_000_000 },
+    ];
+    const more = [
+      { id: 's2', source: 'chatgpt-web', title: '用户清理的执行记录', firstLine: '首句二', reason: 'manual_clean', skippedAt: 1_800_000_100_000 },
+    ];
+    A.ctx.mem0.listSkippedConversations = async (opts = {}) => {
+      A.calls.skippedList.push(opts);
+      return opts.offset ? { items: more, total: 2 } : { items: first, total: 2 };
+    };
+    await renderT9a();
+    // 前面用例可能已用空列表完成过首帧加载；拨一下开关触发一次重新加载
+    const sw = skipRow().children[1].children[0].children[0];
+    await sw.dispatch('change', { target: sw });
+    await waitFor(() => A.all(t9aBox()).some((n) => n.id === 'skipped-records' && A.byClass(n, 'skipped-row').length === 1));
+    const skippedBox = () => A.all(t9aBox()).find((n) => n.id === 'skipped-records');
+    const box = skippedBox();
+    const text = A.text(box);
+    for (const s of ['已跳过的执行记录', '自动跳过的执行记录', '自动跳过']) assert.ok(text.includes(s), s);
+    const rows = A.byClass(box, 'skipped-row');
+    assert.equal(rows.length, 1);
+    assert.match(A.text(rows[0]), /首句一/);
+    assert.match(A.text(rows[0]), /自动跳过/);
+    const moreBtn = A.all(box).find((b) => b.tag === 'button' && A.text(b) === '加载更多');
+    assert.ok(moreBtn, '总数 > 已加载时应显示加载更多');
+    await moreBtn.click();
+    await waitFor(() => A.byClass(skippedBox(), 'skipped-row').length === 2);
+    assert.deepEqual(A.calls.skippedList.map((o) => o.offset), [0, 1]);
+    const text2 = A.text(skippedBox());
+    for (const s of ['用户清理的执行记录', '已清理']) assert.ok(text2.includes(s), s);
+  });
+
+  await test('已跳过列表：恢复抓取调用 IPC；网页来源提示需要在网页重新打开', async () => {
+    A.calls.restoreSkipped.length = 0;
+    A.ctx.mem0.listSkippedConversations = async () => ({
+      items: [{ id: 's-web', source: 'chatgpt-web', title: '网页执行记录', firstLine: '首句', reason: 'auto_ingest', skippedAt: 1_800_000_000_000 }],
+      total: 1,
+    });
+    A.ctx.mem0.restoreSkippedConversation = async (id) => { A.calls.restoreSkipped.push(id); return { restored: 'web', state: baseState() }; };
+    await renderT9a();
+    const sw = skipRow().children[1].children[0].children[0];
+    await sw.dispatch('change', { target: sw });
+    await waitFor(() => A.all(t9aBox()).some((n) => n.id === 'skipped-records' && A.byClass(n, 'skipped-row').length === 1));
+    const skipped = A.all(t9aBox()).find((n) => n.id === 'skipped-records');
+    const btn = A.all(skipped).find((b) => b.tag === 'button' && A.text(b) === '恢复抓取');
+    assert.ok(btn, '每条 skipped 应有恢复抓取按钮');
+    await btn.click();
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('需要在网页上重新打开这段对话')));
+    assert.deepEqual(A.calls.restoreSkipped, ['s-web']);
+  });
+
+  await test('记录页状态条：默认隐藏短会话；显示/隐藏切换 aiKind；执行记录「去清理」跳设置', async () => {
+    const listCalls = [];
+    const row = (id, source, title) => ({
+      id, source, title, updated_at: 1_800_000_000_000, created_at: 1_799_000_000_000,
+      message_count: 4, project_id: null, summary: '', decisions_json: '[]', next_step: '',
+      workspace: null, url: null, original_title: null, stripped_blocks: 0, ingest_method: 'local',
+    });
+    A.ctx.mem0.list = async (opts = {}) => { listCalls.push(opts); return [row('c1', 'claude-code', '普通会话')]; };
+    A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 3, agentTask: 2 });
+    setFullState();
+    await A.ctx.renderList();
+    await tick2();
+    let bar = A.byClass(A.el('list'), 'list-status-bar')[0];
+    assert.ok(bar, '应渲染状态条');
+    let txt = A.text(bar);
+    assert.ok(txt.includes('已隐藏 3 条短会话'), txt);
+    assert.ok(txt.includes('2 条执行记录待清理'), txt);
+    assert.equal(listCalls[0].aiKind, 'visible', '默认只取普通会话');
+    const showBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '显示');
+    assert.ok(showBtn);
+    await showBtn.click();
+    await tick2();
+    assert.equal(listCalls[listCalls.length - 1].aiKind, 'with-trivial', '显示短会话时把 trivial 带上（agent_task 仍隐藏）');
+    bar = A.byClass(A.el('list'), 'list-status-bar')[0];
+    assert.ok(A.text(bar).includes('已显示 3 条短会话'), A.text(bar));
+    const hideBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '隐藏');
+    assert.ok(hideBtn);
+    let jumped = 0;
+    A.ctx.window.mem0Ext.jumpToCleanup = () => { jumped++; };
+    const goBtn = A.all(bar).find((b) => b.tag === 'button' && A.text(b) === '去清理');
+    assert.ok(goBtn);
+    await goBtn.click();
+    assert.equal(jumped, 1, '去清理应跳到设置页清理按钮');
+    // 0/0 不渲染状态条
+    A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 0, agentTask: 0 });
+    await A.ctx.renderList();
+    await tick2();
+    assert.equal(A.byClass(A.el('list'), 'list-status-bar').length, 0, '计数为 0 不显示状态条');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.list-status-bar \{[^}]*background:\s*var\(--surface\)/);
+    assert.match(css, /\.lsb-btn \{[^}]*color:\s*var\(--accent\)/);
+  });
+
+  // ======================================================================
+  section('10h T9b-4：踩坑库按主标签分组 / 组头计数 / 默认 3 条 / 展开收起 / 搜索筛选平铺');
+  const pitCard = (id, primaryTag, tags, updatedAt, title = `经验 ${id}`) => ({
+    id, group: '踩坑与经验库', title, body: `正文 ${id}`,
+    tags: tags || [primaryTag], primaryTag, sourceIds: [], originLabel: 'AI 自动沉淀',
+    superseded: '', sortOrder: 1, createdAt: updatedAt, updatedAt,
+  });
+  const t9b4Memories = [
+    pitCard('w1', 'Windows', ['Windows', 'PowerShell'], 1_700_000_000_100, 'Windows 第一条'),
+    pitCard('w2', 'Windows', ['Windows'], 1_700_000_000_300, 'Windows 第二条'),
+    pitCard('w3', 'Windows', ['Windows'], 1_700_000_000_200, 'Windows 第三条'),
+    pitCard('w4', 'Windows', ['Windows'], 1_700_000_000_050, 'Windows 第四条'),
+    pitCard('s1', 'SQLite', ['SQLite'], 1_700_000_000_090, 'SQLite 第一条'),
+    pitCard('s2', 'SQLite', ['SQLite'], 1_700_000_000_080, 'SQLite 第二条'),
+    pitCard('s3', 'SQLite', ['SQLite'], 1_700_000_000_070, 'SQLite 第三条'),
+    pitCard('e1', 'Electron', ['Electron'], 1_700_000_000_060, 'Electron 第一条'),
+    pitCard('e2', 'Electron', ['Electron'], 1_700_000_000_040, 'Electron 第二条'),
+    // 主进程已经归一化：tags 里写的是别名，前端必须直接使用 primaryTag
+    pitCard('o1', 'Node.js', ['nodejs'], 1_700_000_000_030, 'Node 第一条'),
+    pitCard('x1', '其他', ['未知标签'], 1_700_000_000_020, '其他第一条'),
+  ];
+  const openPitfall = async (memories = t9b4Memories) => {
+    setFullState({ memories });
+    A.ev('window.mem0Ext.openMemory({ type: "group", id: "踩坑与经验库" })');
+    await tick2();
+  };
+  const pitGroups = () => A.byClass(A.el('mem-track'), 'pitfall-group');
+  const groupByName = (tag) => pitGroups().find((g) => A.text(A.byClass(g, 'pitfall-group-name')[0] || A.ctx.document.createElement('span')) === tag);
+
+  await test('分组：主标签组头 + 张数，按张数倒序，「其他」最后；组内按 updatedAt 倒序', async () => {
+    await openPitfall();
+    const groups = pitGroups();
+    assert.deepEqual(groups.map((g) => g.attrs['data-tag']), ['Windows', 'SQLite', 'Electron', 'Node.js', '其他'], '组按张数倒序且「其他」最后');
+    assert.deepEqual(groups.map((g) => A.text(A.byClass(g, 'pitfall-group-cnt')[0])), ['4 张', '3 张', '2 张', '1 张', '1 张']);
+    const win = groupByName('Windows');
+    const titles = A.byClass(win, 'topic-title').map((n) => A.text(n));
+    assert.deepEqual(titles, ['Windows 第二条', 'Windows 第三条', 'Windows 第一条'], '默认 3 条且按更新时间倒序');
+    assert.equal(groups[groups.length - 1].attrs['data-tag'], '其他', '「其他」永远最后');
+    assert.equal(groupByName('Node.js').attrs['data-tag'], 'Node.js', '直接使用主进程 primaryTag，而不是 tags[0]');
+    assertNoBadText('踩坑库分组');
+  });
+
+  await test('默认 3 条：展开全部 N 条 → 显示全部，再点收起回到 3 条', async () => {
+    await openPitfall();
+    const win = groupByName('Windows');
+    assert.equal(A.byClass(win, 'topic-card').length, 3, '默认每组只露前 3 条');
+    const expand = A.byClass(win, 'pitfall-expand')[0];
+    assert.ok(expand, '超过 3 条应有展开按钮');
+    assert.equal(A.text(expand), '展开全部 4 条');
+    await expand.click();
+    await tick2();
+    const win2 = groupByName('Windows');
+    assert.equal(A.byClass(win2, 'topic-card').length, 4, '展开后显示全部');
+    assert.equal(A.text(A.byClass(win2, 'pitfall-expand')[0]), '收起');
+    await A.byClass(win2, 'pitfall-expand')[0].click();
+    await tick2();
+    assert.equal(A.byClass(groupByName('Windows'), 'topic-card').length, 3, '收起后恢复 3 条');
+  });
+
+  await test('标签筛选有值时直接平铺；搜索有值时也平铺（不再分组）', async () => {
+    await openPitfall();
+    const winPill = A.byClass(A.el('mem-track'), 'tag-pill').find((b) => A.text(b).startsWith('Windows'));
+    assert.ok(winPill, '应有 Windows 标签胶囊');
+    await winPill.click();
+    await tick2();
+    assert.equal(pitGroups().length, 0, '标签筛选时不分页分组');
+    assert.equal(A.byClass(A.el('mem-track'), 'topic-card').length, 4, '平铺显示筛选结果');
+
+    const allPill = A.byClass(A.el('mem-track'), 'tag-pill').find((b) => A.text(b).startsWith('全部'));
+    await allPill.click();
+    await tick2();
+    assert.ok(pitGroups().length > 0, '回到「全部」恢复分组');
+
+    const q = A.el('mem-q');
+    q.value = 'Windows 第二条';
+    await q.dispatch('input', { target: q });
+    await new Promise((r) => setTimeout(r, 200));
+    await tick2();
+    assert.equal(pitGroups().length, 0, '搜索视图直接平铺');
+    assert.ok(A.byClass(A.el('mem-track'), 'search-hit-card').length >= 1);
+    q.value = '';
+    await q.dispatch('input', { target: q });
+    await new Promise((r) => setTimeout(r, 200));
+    await tick2();
+  });
+
+  // ======================================================================
+  section('10i T9b-5：踩坑库「整理踩坑库」面板 / 预览 / 逐批应用丢弃 / 备份恢复');
+  const pcDraft = (status = 'ready') => ({
+    batchId: 'run-1-b1', bucket: 'Windows', status, cardCount: 4, createdAt: 1_700_000_000_000,
+    merge: [{ keepId: 'w1', keepTitle: '保留卡', mergeIds: ['w2'], mergeTitles: ['并入卡'], mergedBody: '合并正文', newTags: ['SQLite'] }],
+    toProject: [{ id: 'w3', title: '移入卡', projectId: 'p1', projectName: '目标项目甲', decision: '现象 → 根因 → 解决' }],
+    delete: [{ id: 'w4', title: '删除卡' }],
+    conflicts: [{ id: 'ghost', from: 'delete', reason: 'id-not-in-batch' }],
+  });
+  const pcPreview = (over = {}) => ({
+    ok: true, status: 'preview', runId: 'run-1', cardCount: 4, backupFile: '/tmp/backups/pitfall-2026.json',
+    batchTotal: 1, processed: 1, buckets: [{ bucket: 'Windows', count: 4 }], notes: [],
+    counts: { ready: 1, applied: 0, discarded: 0 }, drafts: [pcDraft()], ...over,
+  });
+  const pcPanel = () => A.byClass(A.el('mem-track'), 'pitfall-cleanup-panel')[0] || null;
+  const pcAllButtons = () => {
+    const root = pcPanel() || A.ctx.document.createElement('div');
+    return A.byClass(root, 'btn').concat(A.byClass(root, 'quiet-btn'));
+  };
+  const pcButton = (label) => pcAllButtons().find((b) => A.text(b).trim() === label);
+
+  await test('踩坑库顶部「整理踩坑库」：开始后显示备份信息、桶、合并/移入事项/删除预览与冲突提示', async () => {
+    await openPitfall();
+    A.calls.pitfallStart = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => {
+      A.calls.pitfallStart++;
+      return { ...pcPreview(), state: baseState({ memories: t9b4Memories }) };
+    };
+    const start = A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库');
+    assert.ok(start, '踩坑库顶部应有整理踩坑库按钮（btn sm）');
+    await start.click();
+    await tick2();
+    assert.equal(A.calls.pitfallStart, 1);
+    const panel = pcPanel();
+    assert.ok(panel, '应出现整理面板');
+    const txt = A.text(panel);
+    for (const part of ['整理踩坑库', 'Windows', '合并 1 组', '移入事项 1 张', '目标项目甲', '删除 1 张', '删除卡', '已备份 4 张卡', 'pitfall-2026.json', '非法/冲突']) {
+      assert.ok(txt.includes(part), `预览缺少：${part}`);
+    }
+    assert.ok(txt.includes('已移入事项的结论不会自动撤回'), '必须说明恢复/移入事项的边界');
+    const toggle = A.byClass(panel, 'pb-toggle')[0];
+    await toggle.click();
+    await tick2();
+    const txt2 = A.text(pcPanel());
+    assert.ok(txt2.includes('并入卡'), '展开后应看到被并入卡标题');
+    assert.ok(txt2.includes('→'), '应显示合并前标题 → 合并后标题');
+    assert.ok(txt2.includes('保留卡'));
+    assertNoBadText('踩坑库整理面板');
+  });
+
+  await test('逐批「应用这一批」调用 IPC；应用后状态变已应用且不再显示操作按钮', async () => {
+    await openPitfall();
+    A.calls.pitfallApply = [];
+    A.calls.pitfallStart = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => ({ ...pcPreview(), state: baseState({ memories: t9b4Memories }) });
+    await A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库').click();
+    await tick2();
+    A.ctx.mem0.applyPitfallCleanupBatch = async (id) => {
+      A.calls.pitfallApply.push(id);
+      return {
+        ok: true,
+        preview: pcPreview({ drafts: [pcDraft('applied')], counts: { ready: 0, applied: 1, discarded: 0 } }),
+        state: baseState({ memories: t9b4Memories }),
+      };
+    };
+    const apply = pcButton('应用这一批');
+    assert.ok(apply, '待应用批次应有「应用这一批」');
+    await apply.click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallApply, ['run-1-b1']);
+    const panel = pcPanel();
+    assert.ok(A.text(panel).includes('已应用'));
+    assert.equal(pcButton('应用这一批'), undefined, '已应用批次不再显示应用按钮');
+  });
+
+  await test('「丢弃」调用 IPC；「全部应用」传当前 runId；「从备份恢复」调恢复 IPC 且取消不报错', async () => {
+    await openPitfall();
+    A.calls.pitfallDiscard = [];
+    A.calls.pitfallApplyAll = [];
+    A.calls.pitfallRestore = 0;
+    A.ctx.mem0.startPitfallCleanup = async () => ({
+      ...pcPreview({ counts: { ready: 2, applied: 0, discarded: 0 } }),
+      state: baseState({ memories: t9b4Memories }),
+    });
+    await A.byClass(A.el('mem-track'), 'btn').find((b) => A.text(b).trim() === '整理踩坑库').click();
+    await tick2();
+    A.ctx.mem0.discardPitfallCleanupBatch = async (id) => {
+      A.calls.pitfallDiscard.push(id);
+      return { ok: true, preview: pcPreview({ drafts: [pcDraft('discarded')], counts: { ready: 1, applied: 0, discarded: 1 } }), state: baseState({ memories: t9b4Memories }) };
+    };
+    await pcButton('丢弃').click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallDiscard, ['run-1-b1']);
+    assert.ok(A.text(pcPanel()).includes('已丢弃'));
+
+    A.ctx.mem0.applyAllPitfallCleanup = async (runId) => {
+      A.calls.pitfallApplyAll.push(runId);
+      return { ok: true, applied: 2, preview: pcPreview({ status: 'done', drafts: [pcDraft('applied')], counts: { ready: 0, applied: 1, discarded: 0 } }), state: baseState({ memories: t9b4Memories }) };
+    };
+    await pcButton('全部应用').click();
+    await tick2();
+    assert.deepEqual(A.calls.pitfallApplyAll, ['run-1']);
+
+    for (const t of A.byClass(A.ctx.document.body, 'toast')) t.remove();
+    A.ctx.mem0.restorePitfallBackup = async () => {
+      A.calls.pitfallRestore++;
+      return { ok: false, canceled: true };
+    };
+    await pcButton('从备份恢复').click();
+    await tick2();
+    assert.equal(A.calls.pitfallRestore, 1);
+    assert.equal(A.byClass(A.ctx.document.body, 'toast').filter((n) => A.text(n).includes('恢复失败')).length, 0, '取消恢复不报错');
+  });
+
   section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');
   const ipcMethods = [
     ['state', 'state'], ['list', 'list'], ['search', 'search'], ['read', 'read'],
-    ['updateConvMeta', 'updateConvMeta'], ['saveProject', 'saveProject'], ['deleteProject', 'deleteProject'],
+    ['updateConvMeta', 'updateConvMeta'], ['saveProject', 'saveProject'], ['deleteProject', 'deleteProject'], ['mergeProjects', 'mergeProjects'],
     ['saveMemory', 'saveMemory'], ['moveMemory', 'moveMemory'], ['deleteMemory', 'deleteMemory'],
     ['batchImportMemories', 'batchImportMemories'], ['splitImportText', 'splitImportText'],
     ['saveAiConfig', 'saveAiConfig'], ['testAiConfig', 'testAiConfig'], ['fetchAiModels', 'fetchAiModels'], ['resolveAiModelEfforts', 'resolveAiModelEfforts'], ['organizeOld', 'organizeOld'],
+    ['setSkipAgentLogs', 'setSkipAgentLogs'], ['conversationKindCounts', 'conversationKindCounts'], ['previewAgentTaskCleanup', 'previewAgentTaskCleanup'],
+    ['cleanupAgentTasks', 'cleanupAgentTasks'], ['listSkippedConversations', 'listSkippedConversations'], ['restoreSkippedConversation', 'restoreSkippedConversation'],
     ['exportMemoryPack', 'exportMemoryPack'], ['importMemoryPack', 'importMemoryPack'],
+    ['startPitfallCleanup', 'startPitfallCleanup'], ['pausePitfallCleanup', 'pausePitfallCleanup'],
+    ['resumePitfallCleanup', 'resumePitfallCleanup'], ['pitfallCleanupState', 'pitfallCleanupState'],
+    ['applyPitfallCleanupBatch', 'applyPitfallCleanupBatch'], ['discardPitfallCleanupBatch', 'discardPitfallCleanupBatch'],
+    ['applyAllPitfallCleanup', 'applyAllPitfallCleanup'], ['listPitfallBackups', 'listPitfallBackups'],
+    ['restorePitfallBackup', 'restorePitfallBackup'],
   ];
   await test('preload 在 window.mem0 下暴露全部 v4 方法', () => {
     for (const [method] of ipcMethods) {

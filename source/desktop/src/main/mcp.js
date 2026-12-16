@@ -797,12 +797,19 @@ function saveMemoryCard(store, args) {
   return { text: out.join('\n') };
 }
 
+/** db.js 生成事项 ID 的格式：crypto.randomUUID() 的标准 UUID */
+const PROJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** save_memory → project：按 ID 或名称匹配，已存在则更新并追加去重，否则新建 */
 function saveMemoryProject(store, args) {
   const query = args.project == null ? '' : String(args.project).trim();
   if (!query) throw new ArgError('target_type="project" 时参数 project 必填（事项 ID 或名称）。');
   let existing = store.getProject(query);
   if (!existing) {
+    // 看起来是事项 ID 却查不到：绝不能把 ID 字符串当成新事项名称新建
+    if (PROJECT_ID_RE.test(query)) {
+      throw new ArgError('事项不存在或已被合并/删除，请先调用 get_memory_context 获取最新事项列表');
+    }
     const all = store.listProjects({ includeArchived: true }) || [];
     const low = query.toLowerCase();
     const exact = all.filter((p) => String(p.name || '').trim().toLowerCase() === low);

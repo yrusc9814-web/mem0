@@ -170,6 +170,8 @@ let lastSync = 0;
 let current = null;
 let query = '';
 let view = 'home';
+// 记录页：默认隐藏 trivial / agent_task；点状态条「显示」后临时把 trivial 放出来（只存本机）
+let recordsShowTrivial = (() => { try { return localStorage.getItem('mem0.showTrivial') === '1'; } catch { return false; } })();
 const selected = new Set(); // 来源筛选：空集合 = 全部来源
 // 记忆页 / 事项 / AI 整理等 0.6.0 新能力由 memory.js 挂到 window.mem0Ext（单测只跑本文件时为空，全部可选）
 const ext = () => window.mem0Ext || null;
@@ -337,6 +339,32 @@ const liRow = (id, source, title, time, onclick, snip) => h('div', { class: `li 
     isWeb(source) ? h('span', { class: 'web-mark', title: '浏览器插件' }, icon('globe', 'globe')) : null,
     h('div', { class: 'tm' }, shortTime(time))),
   snip || null);
+/**
+ * 记录页顶部轻量状态条：短会话隐藏数 / 执行记录待清理数；0 不显示对应部分。
+ * 只用现有字号与颜色变量，不新增配色。
+ */
+function listStatusBar(counts) {
+  const trivial = Math.max(0, Number(counts && counts.trivial) || 0);
+  const agent = Math.max(0, Number(counts && counts.agentTask) || 0);
+  if (!trivial && !agent) return null;
+  const parts = [];
+  if (trivial) {
+    parts.push(h('span', { class: 'lsb-part' },
+      h('span', {}, recordsShowTrivial ? `已显示 ${nf.format(trivial)} 条短会话` : `已隐藏 ${nf.format(trivial)} 条短会话`),
+      h('button', { class: 'lsb-btn', type: 'button', onclick: () => {
+        recordsShowTrivial = !recordsShowTrivial;
+        try { localStorage.setItem('mem0.showTrivial', recordsShowTrivial ? '1' : '0'); } catch { /* 存储不可用时只影响本次 */ }
+        renderList();
+      } }, recordsShowTrivial ? '隐藏' : '显示')));
+  }
+  if (agent) {
+    parts.push(h('span', { class: 'lsb-part' },
+      h('span', {}, `${nf.format(agent)} 条执行记录待清理`),
+      h('button', { class: 'lsb-btn', type: 'button', onclick: () => { const x = ext(); if (x && x.jumpToCleanup) x.jumpToCleanup(); } }, '去清理')));
+  }
+  return h('div', { class: 'list-status-bar' }, ...parts);
+}
+
 async function renderList() {
   const seq = ++listSeq;
   const sources = selected.size ? [...selected] : undefined;
@@ -353,8 +381,10 @@ async function renderList() {
         r.hits[0] ? h('div', { class: 'snip' }, highlight(r.hits[0].snippet, terms)) : null));
     }
   } else {
-    const rows = await mem0.list({ sources, limit: 300 });
+    const rows = await mem0.list({ sources, limit: 300, aiKind: recordsShowTrivial ? 'with-trivial' : 'visible' });
+    const counts = mem0.conversationKindCounts ? await mem0.conversationKindCounts({ sources }) : { trivial: 0, agentTask: 0 };
     if (seq !== listSeq) return;
+    out.push(listStatusBar(counts));
     if (!rows.length) out.push(h('div', { class: 'empty' }, '还没有备份的对话'));
     const x = ext();
     const rowOf = (r) => liRow(r.id, r.source, r.title, r.updated_at, () => openConversation(r.id, []), x ? x.liSub(r) : null);
@@ -407,9 +437,34 @@ let outlineCleanup = null;
 function workspaceTip(path) {
   const btnCopy = h('button', { class: 'ws-path', type: 'button', title: '点击复制路径' }, h('span', { class: 'mono' }, path), icon('copy', 'i-copy'), icon('check', 'i-check'));
   btnCopy.addEventListener('click', flashCopied(btnCopy, path));
-  return h('span', { class: 'ws-tip' },
-    h('button', { class: 'ws-btn', type: 'button', 'aria-label': '工作区路径', 'aria-describedby': 'ws-pop' }, icon('help')),
-    h('span', { class: 'pop ws-pop', id: 'ws-pop', role: 'tooltip' }, btnCopy));
+  const wsBtn = h('button', { class: 'ws-btn', type: 'button', 'aria-label': '工作区路径', 'aria-describedby': 'ws-pop' }, icon('help'));
+  const pop = h('span', { class: 'pop ws-pop', id: 'ws-pop', role: 'tooltip' }, btnCopy);
+  const tip = h('span', { class: 'ws-tip' }, wsBtn, pop);
+  // 气泡 position: fixed + 打开时按视口夹取，长路径不会被详情栏 overflow:hidden 裁掉，也不会越出窗口左右边缘
+  const place = () => {
+    if (!pop.isConnected) return;
+    const a = wsBtn.getBoundingClientRect();
+    const margin = 12; const gap = 8;
+    const width = Math.min(pop.offsetWidth || Math.min(460, window.innerWidth - margin * 2), window.innerWidth - margin * 2);
+    const height = pop.offsetHeight || 60;
+    let left = a.left + a.width / 2 - width / 2;
+    left = Math.max(margin, Math.min(left, window.innerWidth - margin - width));
+    let top = a.bottom + gap;
+    if (top + height > window.innerHeight - margin) {
+      const above = a.top - gap - height;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - margin - height);
+    }
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    // 小三角始终指向问号按钮中心，同时夹在气泡内部
+    const arrow = a.left + a.width / 2 - left;
+    pop.style.setProperty('--ws-arrow', `${Math.max(8, Math.min(width - 8, arrow))}px`);
+  };
+  tip.addEventListener('mouseenter', place);
+  tip.addEventListener('focusin', place);
+  const reflow = () => { if (tip.matches(':hover') || tip.contains(document.activeElement)) place(); };
+  window.addEventListener('resize', reflow);
+  return tip;
 }
 function pluginPill() {
   return h('span', { class: 'plugin-pill' }, '由', h('span', { class: 'pp-in' }, brandMark('pp-mark'), '浏览器插件'), '存下');
@@ -644,6 +699,29 @@ function renderLocalSources() {
   fill($('#local-sources'), ...rows);
 }
 
+/** 菜单按视口夹取（memory.js 的「获取模型」长列表用）：窗口矮时向上翻，内容自身滚动 */
+function fitMenuToWindow(pop, anchor, opts) {
+  if (!pop || !pop.isConnected) return;
+  const margin = 12; const gap = 6;
+  const a = anchor.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const width = Math.max(200, Math.min(opts && opts.width ? opts.width : a.width, vw - margin * 2));
+  const maxHeight = (opts && opts.maxHeight) || 460;
+  const below = vh - margin - (a.bottom + gap);
+  const above = a.top - gap - margin;
+  let height; let top;
+  if (below >= 160 || below >= above) { height = Math.min(maxHeight, below); top = a.bottom + gap; }
+  else { height = Math.min(maxHeight, above); top = a.top - gap - height; }
+  height = Math.max(96, Math.min(height, vh - margin * 2));
+  pop.style.position = 'fixed';
+  pop.style.right = 'auto';
+  pop.style.bottom = 'auto';
+  pop.style.left = `${Math.max(margin, Math.min(a.left, vw - margin - width))}px`;
+  pop.style.top = `${Math.max(margin, Math.min(top, vh - margin - height))}px`;
+  pop.style.width = `${width}px`;
+  pop.style.maxHeight = `${height}px`;
+}
 /** 帮助浮层定位：返回视口坐标，水平与垂直都夹在窗口内，下方放不下时翻到上方 */
 function fitPopover(anchor, size, viewport, margin = 12) {
   const w = size.width || 0; const h = size.height || 0;

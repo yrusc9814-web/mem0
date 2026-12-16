@@ -182,7 +182,7 @@ const MEMORY_GROUP_META = {
   '个人与职业背景': { icon: 'user', copyLabel: '复制本页' },
   '协作与沟通准则': { icon: 'shield', copyLabel: '复制准则 MD' },
   '环境与工作流': { icon: 'monitor', copyLabel: '复制本页' },
-  '踩坑与经验库': { icon: 'bulb', copyLabel: '复制本页', presetTags: ['Windows', '网络', 'SQLite', '采集与前端'] },
+  '踩坑与经验库': { icon: 'bulb', copyLabel: '复制本页', presetTags: ['Windows', 'Electron', 'SQLite', '网络/代理'] },
 };
 const memoryGroupMeta = () => MEMORY_GROUPS.map((id) => ({ id, ...(MEMORY_GROUP_META[id] || { icon: 'bulb', copyLabel: '复制本页' }) }));
 
@@ -221,6 +221,7 @@ function fullState() {
     memories: store.listMemories(),
     memoryGroups: memoryGroupMeta(),
     ai: aiOrganizer ? aiOrganizer.getPublicState() : { ...EMPTY_AI_STATE },
+    skipAgentLogs: store.getSkipAgentTasksEnabled(),
     autoLaunch: autoLaunch.get(),
     localSources: ingestor.getStatus(),
     webSources: WEB_SOURCES.map((p) => ({ id: `${p}-web`, platform: p, enabled: store.isSourceEnabled(`${p}-web`) })),
@@ -292,6 +293,10 @@ function registerIpc() {
   ipcMain.handle('deleteProject', guard((id) => {
     const project = store.deleteProject(id);
     return { ...(project || {}), project, state: fullState() };
+  }));
+  ipcMain.handle('mergeProjects', guard((sourceId, targetId) => {
+    const result = store.mergeProjects(sourceId, targetId);
+    return { ...result, state: fullState() };
   }));
   ipcMain.handle('saveMemory', guard((card) => {
     const memory = store.saveMemory(card || {});
@@ -371,6 +376,39 @@ function registerIpc() {
     push('changed', state);
     return { ...result, state };
   }));
+  // T9a：不抓取 AI 执行记录开关、清理预览/执行、已跳过列表
+  ipcMain.handle('setSkipAgentLogs', guard((enabled) => {
+    store.setSkipAgentTasksEnabled(!!enabled);
+    const state = fullState();
+    push('changed', state);
+    return state;
+  }));
+  ipcMain.handle('conversationKindCounts', guard((opts) => store.conversationKindCounts(opts || {})));
+  ipcMain.handle('previewAgentTaskCleanup', guard(() => store.previewAgentTaskCleanup()));
+  ipcMain.handle('cleanupAgentTasks', guard(async (ids) => {
+    // 先暂停整理队列并等当前一条结束；finally 里恢复，任何失败都不让队列停住
+    if (aiOrganizer) await aiOrganizer.pause();
+    try {
+      const result = await store.cleanupAgentTasks(ids);
+      const state = fullState();
+      push('changed', state);
+      return { ...result, state };
+    } finally {
+      if (aiOrganizer) aiOrganizer.resume();
+    }
+  }));
+  ipcMain.handle('listSkippedConversations', guard((opts) => {
+    const items = store.listSkippedConversations(opts || {});
+    return { items, total: store.countSkippedConversations() };
+  }));
+  ipcMain.handle('restoreSkippedConversation', guard(async (id) => {
+    const result = store.restoreSkipped(id);
+    // 本机来源：游标已被删除，立刻对该来源触发一次重新扫描，让原文件被重读入库
+    if (result.restored === 'rescan' && ingestor) await ingestor.scanOnce();
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
   ipcMain.handle('organizeOld', guard(async (opts) => {
     const result = await aiOrganizer.organizeOldConversations(opts || {});
     const state = fullState();
@@ -417,6 +455,68 @@ function registerIpc() {
       return { ok: false, error: String(e.message || e), state: fullState() };
     }
   }));
+  // T9b-5：整理旧踩坑库（备份 → 分桶草稿 → 逐批预览应用 → 从备份恢复）
+  ipcMain.handle('startPitfallCleanup', guard(async () => {
+    const result = await aiOrganizer.startPitfallCleanup({ background: true });
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('pausePitfallCleanup', guard(() => {
+    const preview = aiOrganizer.pausePitfallCleanup();
+    const state = fullState();
+    push('changed', state);
+    return { ...preview, state };
+  }));
+  ipcMain.handle('resumePitfallCleanup', guard(async () => {
+    const result = await aiOrganizer.resumePitfallCleanup({ background: true });
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('pitfallCleanupState', guard(() => aiOrganizer.getPitfallCleanupPreview()));
+  ipcMain.handle('applyPitfallCleanupBatch', guard((batchId) => {
+    const result = aiOrganizer.applyPitfallCleanupBatch(String(batchId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('discardPitfallCleanupBatch', guard((batchId) => {
+    const result = aiOrganizer.discardPitfallCleanupBatch(String(batchId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('applyAllPitfallCleanup', guard((runId) => {
+    const result = aiOrganizer.applyAllPitfallCleanup(String(runId || ''));
+    const state = fullState();
+    push('changed', state);
+    return { ...result, state };
+  }));
+  ipcMain.handle('listPitfallBackups', guard(() => aiOrganizer.listPitfallBackups()));
+  ipcMain.handle('restorePitfallBackup', guard(async () => {
+    const picked = await showOpen({
+      title: '从备份恢复踩坑库',
+      defaultPath: path.join(dataDir(), 'backups'),
+      properties: ['openFile'],
+      filters: [{ name: '踩坑库备份', extensions: ['json'] }],
+    });
+    if (!picked || picked.canceled || !picked.filePaths || !picked.filePaths[0]) {
+      return { ok: false, canceled: true, state: fullState() };
+    }
+    if (!/^pitfall-.*\.json$/.test(path.basename(picked.filePaths[0]))) {
+      return { ok: false, error: '请选择 backups 目录下的 pitfall-*.json 备份', state: fullState() };
+    }
+    try {
+      const result = aiOrganizer.restorePitfallBackup(picked.filePaths[0]);
+      const state = fullState();
+      push('changed', state);
+      return { ...result, state };
+    } catch (e) {
+      return { ok: false, error: `恢复失败：${String(e.message || e)}`, state: fullState() };
+    }
+  }));
+
   ipcMain.handle('delete', guard(async (id) => {
     const { response } = await showBox({ type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1, message: '从 mem0 删除这个会话？', detail: '只删除本地备份，不影响原平台。若原会话之后有新消息，会被重新备份。' });
     if (response !== 0) return false;

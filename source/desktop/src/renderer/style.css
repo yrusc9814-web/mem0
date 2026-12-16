@@ -180,7 +180,8 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .mi .all-ico { width: 14px; height: 14px; color: var(--muted); }
 .mi-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mi-main .src-label, .mi-main > .src-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mi .ct { margin-left: auto; color: var(--muted); font-size: 12px; padding-left: 8px; }
+.mi-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mi .ct { margin-left: auto; flex-shrink: 0; color: var(--muted); font-size: 12px; padding-left: 8px; }
 .menu .sep { height: .5px; background: var(--line); margin: 4px 6px; }
 :root[data-theme=dark] .menu .sep { background: rgba(255,255,255,.1); }
 .menu .gh { font-size: 11.5px; color: var(--muted); padding: 4px 8px 2px 38px; }
@@ -213,10 +214,11 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .ws-btn { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 7px; background: transparent; color: var(--muted); padding: 0; }
 .ws-btn svg { width: 14px; height: 14px; }
 .ws-btn:hover, .ws-btn:focus-visible { color: var(--text); background: var(--accent-soft); }
-/* 工作区路径气泡：不透明底 + 明显投影 + 指向「?」的小三角，浮在消息之上时也一眼看出是弹出层 */
-.ws-pop { position: absolute; left: 50%; top: calc(100% + 8px); transform: translateX(-50%); z-index: 40; padding: 10px 14px; display: none; width: max-content; max-width: min(460px, 70vw);
+/* 工作区路径气泡：不透明底 + 明显投影 + 指向「?」的小三角，浮在消息之上时也一眼看出是弹出层
+   位置由 app.js 按视口夹取（position: fixed），长路径不会被详情栏裁掉或顶出窗口 */
+.ws-pop { position: fixed; left: 0; top: 0; z-index: 40; padding: 10px 14px; display: none; width: max-content; max-width: min(460px, 70vw);
   background: var(--surface2); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: var(--pop-shadow); }
-.ws-pop::before { content: ''; position: absolute; left: 50%; top: -5px; width: 10px; height: 10px; margin-left: -5px; background: inherit; transform: rotate(45deg); border-radius: 2px 0 0 0; box-shadow: -.5px -.5px 0 var(--pop-edge); }
+.ws-pop::before { content: ''; position: absolute; left: var(--ws-arrow, 50%); top: -5px; width: 10px; height: 10px; margin-left: -5px; background: inherit; transform: rotate(45deg); border-radius: 2px 0 0 0; box-shadow: -.5px -.5px 0 var(--pop-edge); }
 .ws-tip:hover .ws-pop, .ws-tip:focus-within .ws-pop { display: block; }
 .ws-tip::after { content: ''; position: absolute; left: -6px; right: -6px; top: 100%; height: 10px; } /* 悬停桥 */
 .ws-path { display: flex; align-items: flex-start; gap: 8px; border: 0; background: none; padding: 0; color: var(--text); text-align: left; font-size: 12.5px; line-height: 1.55; }

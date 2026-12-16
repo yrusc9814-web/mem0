@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld('mem0', {
   /** 记忆页：推进事项与常驻卡片读写（SPEC 4.4） */
   saveProject: call('saveProject'),
   deleteProject: call('deleteProject'),
+  /** 手动把源推进事项合并到目标事项（会话迁移 + 结论去重，源事项删除） */
+  mergeProjects: call('mergeProjects'),
   saveMemory: call('saveMemory'),
   moveMemory: call('moveMemory'),
   deleteMemory: call('deleteMemory'),
@@ -34,9 +36,27 @@ contextBridge.exposeInMainWorld('mem0', {
   /** 只读解析单个模型的推理档位（AC4.1 / AC4.2，未命中返回 efforts: null） */
   resolveAiModelEfforts: call('resolveAiModelEfforts'),
   organizeOld: call('organizeOld'),
+  /** T9a：不抓取 AI 执行记录的开关、清理预览/执行、已跳过列表 */
+  setSkipAgentLogs: call('setSkipAgentLogs'),
+  conversationKindCounts: call('conversationKindCounts'),
+  previewAgentTaskCleanup: call('previewAgentTaskCleanup'),
+  cleanupAgentTasks: call('cleanupAgentTasks'),
+  listSkippedConversations: call('listSkippedConversations'),
+  /** 恢复单条被跳过的执行记录（备份直接写回 / 删游标重扫 / 网页提示） */
+  restoreSkippedConversation: call('restoreSkippedConversation'),
   /** 跨设备记忆包导出 / 导入（mem0-memory-pack-v1） */
   exportMemoryPack: call('exportMemoryPack'),
   importMemoryPack: call('importMemoryPack'),
+  /** T9b-5：整理旧踩坑库（开始 / 暂停 / 续跑 / 状态预览 / 逐批应用丢弃 / 全部应用 / 备份恢复） */
+  startPitfallCleanup: call('startPitfallCleanup'),
+  pausePitfallCleanup: call('pausePitfallCleanup'),
+  resumePitfallCleanup: call('resumePitfallCleanup'),
+  pitfallCleanupState: call('pitfallCleanupState'),
+  applyPitfallCleanupBatch: call('applyPitfallCleanupBatch'),
+  discardPitfallCleanupBatch: call('discardPitfallCleanupBatch'),
+  applyAllPitfallCleanup: call('applyAllPitfallCleanup'),
+  listPitfallBackups: call('listPitfallBackups'),
+  restorePitfallBackup: call('restorePitfallBackup'),
   setSource: call('setSource'),
   rescan: call('rescan'),
   connectClient: call('connectClient'),

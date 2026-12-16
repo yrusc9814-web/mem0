@@ -35,7 +35,7 @@ Object.assign(process.env, {
 
 const ROOT = path.resolve(__dirname, '..');
 const { dataDir, sourceRoots, mcpToken } = require(path.join(ROOT, 'src/main/paths'));
-const { Store, MEMORY_GROUPS, ALL_SOURCES, AI_MAX_FAILS } = require(path.join(ROOT, 'src/main/db'));
+const { Store, MEMORY_GROUPS, ALL_SOURCES, AI_MAX_FAILS, hash } = require(path.join(ROOT, 'src/main/db'));
 const { LocalIngestor, ADAPTERS } = require(path.join(ROOT, 'src/main/ingest'));
 const { startMcpServer } = require(path.join(ROOT, 'src/main/mcp'));
 const { startBridge } = require(path.join(ROOT, 'src/main/bridge'));
@@ -2261,6 +2261,19 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
         const ok = await client.callTool({ name: 'recall', arguments: { query: '"(NEAR*' } });
         assert.ok(!ok.isError);
       });
+      await t('3 mcp', 'save_memory project：不存在但形如事项 ID 的 UUID 报错且不新建；普通新名称仍新建', async () => {
+        const before = store.listProjects({ includeArchived: true }).length;
+        const ghost = '00000000-0000-4000-8000-000000000000';
+        const bad = await client.callTool({ name: 'save_memory', arguments: { target_type: 'project', project: ghost } });
+        assert.equal(bad.isError, true);
+        assert.match(bad.content[0].text, /事项不存在或已被合并\/删除/);
+        assert.equal(store.getProject(ghost), null, '不得把 ID 字符串当成事项名称落库');
+        assert.equal(store.listProjects({ includeArchived: true }).length, before);
+
+        const ok = await client.callTool({ name: 'save_memory', arguments: { target_type: 'project', project: 'T8 MCP 普通新事项', progress: '普通名称应新建' } });
+        assert.ok(!ok.isError);
+        assert.ok(store.listProjects().some((p) => p.name === 'T8 MCP 普通新事项'));
+      });
       await client.close();
 
       // ---------- 访问密钥 ----------
@@ -2498,6 +2511,53 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'memories', 'memories_fts')").get().n, 3);
     });
 
+    await t('2d T9a 迁移', '老库补 conversations.ai_kind 默认 chat，并建 skipped_conversations 表', () => {
+      assert.equal(store.db.prepare("SELECT ai_kind FROM conversations WHERE id = 'conv-old'").get().ai_kind, 'chat');
+      const cols = store.db.prepare('PRAGMA table_info(skipped_conversations)').all().map((c) => c.name);
+      assert.deepEqual(cols, [
+        'id', 'source', 'source_locator', 'title', 'first_line', 'user_turns', 'msg_count',
+        'reason', 'project_id', 'backup_file', 'skipped_at',
+      ]);
+      assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table' AND name = 'skipped_conversations'").get().n, 1);
+      // 老库不做启动时重判：已有会话全部保持 chat
+      assert.equal(store.db.prepare("SELECT COUNT(*) n FROM conversations WHERE ai_kind <> 'chat'").get().n, 0);
+    });
+
+    await t('2d T9a 设置', '「不抓取 AI 执行记录」默认开，关闭/开启可落 kv 并跨实例恢复', () => {
+      const s = freshStore();
+      assert.equal(s.getSkipAgentTasksEnabled(), true, 'kv 无记录时默认开启');
+      assert.equal(s.setSkipAgentTasksEnabled(false), false);
+      assert.equal(s.getSkipAgentTasksEnabled(), false);
+      assert.equal(s.getKv('skip_agent_tasks'), '0');
+      s.close();
+      const s2 = Store.open(path.dirname(s.file));
+      assert.equal(s2.getSkipAgentTasksEnabled(), false, '关闭状态跨实例保留');
+      assert.equal(s2.setSkipAgentTasksEnabled(true), true);
+      assert.equal(s2.getKv('skip_agent_tasks'), '1');
+      s2.close();
+    });
+
+    await t('2d T9a 迁移', '已升到 v2 但没有 ai_kind 的旧库：重新打开幂等补列补表，数据无损', () => {
+      const dir = path.join(T, 'db-t9a-v2-old');
+      fs.mkdirSync(dir);
+      const s = Store.open(dir);
+      s.upsertConversation({
+        source: 'codex', externalId: 'legacy-ai-kind', ingestMethod: 'local', title: '旧 v2 会话',
+        messages: [{ role: 'user', content: '旧 v2 正文' }, { role: 'assistant', content: '回答' }],
+      });
+      s.close();
+      const raw = new DatabaseSync(path.join(dir, 'mem0.db'));
+      raw.exec('DROP TABLE skipped_conversations');
+      raw.exec('ALTER TABLE conversations DROP COLUMN ai_kind');
+      raw.exec('PRAGMA user_version = 2');
+      raw.close();
+      const s2 = Store.open(dir);
+      assert.equal(s2.db.prepare('SELECT ai_kind FROM conversations WHERE external_id = ?').get('legacy-ai-kind').ai_kind, 'chat');
+      assert.equal(s2.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name = 'skipped_conversations'").get().n, 1);
+      assert.equal(s2.getConversation(s2.db.prepare('SELECT id FROM conversations LIMIT 1').get().id, { limit: 10 }).messages.length, 2);
+      s2.close();
+    });
+
     await t('2d v2 迁移', '重复打开幂等：不重复加列、不丢数据、版本仍为 2', () => {
       store.close();
       store = Store.open(v1dir);
@@ -2505,7 +2565,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       store = Store.open(v1dir);
       assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
       const cols = store.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
-      assert.equal(cols.length, 23, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at 补列，实际 ${cols.length}`);
+      assert.equal(cols.length, 24, `v1 的 10 列 + v2 的 11 列（含 summary_locked）+ ai_fail_count / snapshot_at / ai_kind 补列，实际 ${cols.length}`);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(cols.filter((c) => c === 'project_id').length, 1);
       assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 2);
@@ -2524,7 +2584,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const ps = Store.open(pdir);
       const cols = ps.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
       assert.equal(cols.filter((c) => c === 'summary').length, 1);
-      assert.equal(cols.length, 23);
+      assert.equal(cols.length, 24);
       assert.equal(cols.filter((c) => c === 'summary_locked').length, 1);
       assert.equal(ps.db.prepare('PRAGMA user_version').get().user_version, 2);
       ps.close();
@@ -2702,7 +2762,13 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   // =====================================================================
   {
     const store = freshStore();
-    const up = (externalId, messages, extra = {}) => store.upsertConversation({ source: 'claude-code', externalId, ingestMethod: 'local', messages, ...extra });
+    const up = (externalId, messages, extra = {}) => {
+      const out = store.upsertConversation({ source: 'claude-code', externalId, ingestMethod: 'local', messages, ...extra });
+      // T9a：本节检验工作区归属/静默锁，测试正文很短会被判 trivial；显式标成 chat 保持原用例语义
+      store.db.prepare("UPDATE conversations SET ai_kind = 'chat' WHERE id = ?").run(out.id);
+      if (extra.workspace) store._autoAssignConversations();
+      return out;
+    };
     const rowOf = (externalId) => store.db.prepare("SELECT * FROM conversations WHERE source='claude-code' AND external_id=?").get(externalId);
     const msg = (text) => [{ role: 'user', content: text }];
 
@@ -4108,14 +4174,19 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     const enable = (org) => org.saveConfig({
       enabled: true, provider: 'openai', baseUrl: mockBase, model: 'mock-model', apiKey: 'test-key-1234567890',
     });
-    const addConv = (store, externalId, contents, updatedAt) => store.upsertConversation({
-      source: 'claude-code',
-      externalId,
-      ingestMethod: 'local',
-      createdAt: updatedAt - 1000,
-      updatedAt,
-      messages: contents.map((content, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content })),
-    });
+    const addConv = (store, externalId, contents, updatedAt) => {
+      const out = store.upsertConversation({
+        source: 'claude-code',
+        externalId,
+        ingestMethod: 'local',
+        createdAt: updatedAt - 1000,
+        updatedAt,
+        messages: contents.map((content, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content })),
+      });
+      // T9a：本节检验 AI 整理本身；测试正文很短会被判 trivial，显式标成 chat 保持原用例语义
+      store.db.prepare("UPDATE conversations SET ai_kind = 'chat', ai_organized_at = NULL, ai_msg_watermark = 0 WHERE id = ?").run(out.id);
+      return out;
+    };
     const waitFor = async (fn, timeout = 2000) => {
       const started = Date.now();
       while (!fn()) {
@@ -5253,6 +5324,1272 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2k. T8：项目查重 / workspace 保护与回填 / 手动合并 / MCP 旧 bug
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, buildOrganizePrompt, normalizeProjectName,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const {
+      normWorkspacePath, isGenericWorkspace, workspaceContains, workspacesOverlap,
+    } = require(path.join(ROOT, 'src/main/db'));
+
+    const addConvForT8 = (store, externalId, updatedAt) => store.upsertConversation({
+      source: 'claude-code', externalId, ingestMethod: 'local', createdAt: updatedAt - 1000, updatedAt,
+      messages: [{ role: 'user', content: `问题 ${externalId}` }, { role: 'assistant', content: '回答' }],
+    });
+
+    const addLinkedConv = (store, externalId, workspace, projectId, locked = 0) => {
+      const c = store.upsertConversation({
+        source: 'claude-code', externalId, ingestMethod: 'local', workspace,
+        messages: [{ role: 'user', content: `会话 ${externalId}` }, { role: 'assistant', content: '回答' }],
+      });
+      store.db.prepare('UPDATE conversations SET project_id = ?, project_locked = ? WHERE id = ?').run(projectId, locked, c.id);
+      return c;
+    };
+
+    await t('2k 泛化目录', 'isGenericWorkspace / workspacesOverlap：空值、根、主目录、桌面/下载/文档、临时目录；空串不互相命中', () => {
+      for (const p of ['', null, undefined, '/', 'C:/', 'C:\\', os.homedir(), path.join(os.homedir(), 'Desktop'),
+        path.join(os.homedir(), 'Downloads'), path.join(os.homedir(), 'Documents'), path.join(os.homedir(), '桌面'),
+        path.join(os.homedir(), '下载'), path.join(os.homedir(), '文档'), '/home/me', '/Users/me', 'C:/Users/me',
+        '/home/me/Desktop', '/home/me/下载', '/tmp', os.tmpdir(), 'C:/Users/me/AppData/Local/Temp']) {
+        assert.equal(isGenericWorkspace(p), true, `应判为泛化目录：${p}`);
+      }
+      assert.equal(isGenericWorkspace('/home/me/app'), false);
+      assert.equal(isGenericWorkspace('C:\\Proj\\A'), false);
+      assert.equal(isGenericWorkspace('/w/a'), false);
+      assert.equal(workspacesOverlap('', ''), false, '空串与空串不互相命中');
+      assert.equal(workspacesOverlap('', '/w/a'), false);
+      assert.equal(workspacesOverlap('C:\\Proj\\A\\', 'c:/proj/a'), true, '反斜杠/盘符大小写/尾部斜杠应视为同一目录');
+      assert.equal(workspacesOverlap('/w/a', '/w/a/src'), true, '上下级命中');
+      assert.equal(workspacesOverlap('/w/a', '/w/a-other'), false, '前缀近似不是上下级');
+      assert.equal(workspaceContains('/w/a', '/w/a'), true);
+      assert.equal(normWorkspacePath('C:\\Proj\\A\\'), 'c:/proj/a');
+
+      // matchProjectByWorkspace 必须跳过存量里的泛化 workspace 事项
+      const s = freshStore();
+      const desktopWs = path.join(os.homedir(), 'Desktop');
+      const homeProj = s.saveProject({ name: '存量泛化事项', workspace: desktopWs });
+      assert.equal(s.matchProjectByWorkspace(desktopWs), null, '主目录 Desktop 事项不参与工作区匹配');
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 'generic-ws-conv', ingestMethod: 'local',
+        workspace: path.join(desktopWs, '某个项目'), messages: [{ role: 'user', content: '不应被泛化事项吸走' }],
+      });
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).project_id, null);
+      assert.equal(s.getProject(homeProj.id).workspace, desktopWs, '存量数据原样保留，仅匹配时跳过');
+      s.close();
+    });
+
+    await t('2k 名称查重', '名称归一化精确查重：空白/标点/大小写差异命中；不同专项不命中；已结项不参与；不做前缀匹配', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      const p = s.saveProject({ name: '搭饭小馆 Android 版', workspace: 'C:\\Proj\\A\\' });
+      const same = org._applyProjectMatch({ action: 'new', newProjectName: '搭饭小馆android版。' }, { workspace: 'c:/proj/a' });
+      assert.equal(same, p.id, '归一化后完全相等应按 existing 归入已有事项');
+      assert.equal(s.listProjects().length, 1);
+      assert.equal(normalizeProjectName('搭饭小馆 Android 版'), '搭饭小馆android版');
+
+      const win = s.saveProject({ name: 'Windows C 盘清理' });
+      const other = org._applyProjectMatch({ action: 'new', newProjectName: 'Windows 网络优化' }, {});
+      assert.notEqual(other, win.id, '互不相干的专项任务不得按公共前缀合并');
+      assert.equal(s.listProjects().length, 3);
+
+      const archived = s.saveProject({ name: '已结项事项', archived: true });
+      const recreated = org._applyProjectMatch({ action: 'new', newProjectName: '已结项事项。' }, {});
+      assert.notEqual(recreated, archived.id, '已结项事项不参与查重');
+      assert.equal(s.listProjects().length, 4);
+      assert.equal(s.listProjects({ includeArchived: true }).length, 5);
+
+      // 纯前缀不同名：仍然新建
+      const n1 = org._applyProjectMatch({ action: 'new', newProjectName: 'Claude 桌面端' }, {});
+      const n2 = org._applyProjectMatch({ action: 'new', newProjectName: 'Claude 桌面端主题插件' }, {});
+      assert.notEqual(n1, n2, '只做完全相等查重，不做前缀/相似度匹配');
+      s.close();
+    });
+
+    await t('2k 新建 workspace', 'AI 新建事项：非泛化且未被占用才写 workspace；泛化目录、被占用目录及其上下级都不写入', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      const occupied = s.saveProject({ name: '占用事项', workspace: 'C:\\Proj\\A\\' });
+
+      const a = org._applyProjectMatch({ action: 'new', newProjectName: '新目录事项' }, { workspace: 'D:\\New\\Proj\\' });
+      assert.equal(s.getProject(a).workspace, 'D:\\New\\Proj\\', '无冲突目录应写入');
+      const child = org._applyProjectMatch({ action: 'new', newProjectName: '子目录事项' }, { workspace: 'd:/new/proj/src' });
+      assert.equal(s.getProject(child).workspace, null, '已是活跃事项的下级目录不得写入');
+      const parent = org._applyProjectMatch({ action: 'new', newProjectName: '上级目录事项' }, { workspace: 'C:\\Proj' });
+      assert.equal(s.getProject(parent).workspace, null, '已是活跃事项的上级目录不得写入');
+      const same = org._applyProjectMatch({ action: 'new', newProjectName: '同一目录事项' }, { workspace: 'c:/proj/a' });
+      assert.equal(s.getProject(same).workspace, null, '同一目录（归一化后）不得写入');
+
+      for (const [i, ws] of ['', '/', 'C:/', os.homedir(), path.join(os.homedir(), 'Desktop'), '/tmp'].entries()) {
+        const id = org._applyProjectMatch({ action: 'new', newProjectName: `泛化目录事项 ${i}` }, { workspace: ws });
+        assert.equal(s.getProject(id).workspace, null, `泛化目录不得落库：${ws}`);
+      }
+      assert.equal(s.getProject(occupied.id).workspace, 'C:\\Proj\\A\\');
+      s.close();
+    });
+
+    await t('2k B2b 回填', '存量事项补 workspace：多数目录占比 ≥50% 时回填，不足、泛化或被其他活跃事项占用时不填', () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '多数目录事项' });
+      addLinkedConv(s, 'b2b-a1', '/w/a', p.id);
+      addLinkedConv(s, 'b2b-a2', '/w/a', p.id);
+      addLinkedConv(s, 'b2b-b1', '/w/b', p.id);
+      assert.equal(s.backfillProjectWorkspace(p.id).workspace, '/w/a', '2/3 ≥ 50% 应回填');
+
+      const half = s.saveProject({ name: '正好一半事项' });
+      addLinkedConv(s, 'b2b-half-1', '/w/half', half.id);
+      addLinkedConv(s, 'b2b-half-2', '/w/other', half.id);
+      assert.equal(s.backfillProjectWorkspace(half.id).workspace, '/w/half', '正好 50% 应回填');
+
+      const low = s.saveProject({ name: '不足一半事项' });
+      addLinkedConv(s, 'b2b-low-1', '/w/low', low.id);
+      addLinkedConv(s, 'b2b-low-2', '/w/x', low.id);
+      addLinkedConv(s, 'b2b-low-3', '/w/y', low.id);
+      assert.equal(s.backfillProjectWorkspace(low.id).workspace, null, '不足 50% 不填');
+
+      const generic = s.saveProject({ name: '泛化目录事项' });
+      addLinkedConv(s, 'b2b-g1', '/tmp', generic.id);
+      addLinkedConv(s, 'b2b-g2', os.homedir(), generic.id);
+      assert.equal(s.backfillProjectWorkspace(generic.id).workspace, null, '泛化目录不参与回填');
+
+      const other = s.saveProject({ name: '占用者', workspace: '/w/occupied' });
+      const blocked = s.saveProject({ name: '被占用事项' });
+      addLinkedConv(s, 'b2b-occ-1', '/w/occupied', blocked.id);
+      addLinkedConv(s, 'b2b-occ-2', '/w/occupied', blocked.id);
+      assert.equal(s.backfillProjectWorkspace(blocked.id).workspace, null, '被其他活跃事项占用的目录不得回填');
+      assert.equal(s.getProject(other.id).workspace, '/w/occupied');
+      s.close();
+    });
+
+    await t('2k 合并事项', 'mergeProjects：会话全部迁移且 locked=1；结论归一化去重；progress 取较新；nextStep 拼接；源被删；记忆包结构完整', () => {
+      const s = freshStore();
+      const base = 1_800_000_000_000;
+      const target = s.saveProject({
+        name: '目标事项', state: '待验证', workspace: '/w/target',
+        progress: '目标进展', decisions: ['结论甲。', '共同结论'], rejected: ['否决甲'],
+        nextStep: '目标下一步',
+      });
+      const source = s.saveProject({
+        name: '源事项', state: '卡住', workspace: '/w/source',
+        progress: '源进展', decisions: ['共同结论；', '结论乙。'], rejected: ['否决甲;', '否决乙'],
+        nextStep: '源下一步',
+      });
+      s.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(base - 3000, target.id);
+      s.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(base - 1000, source.id);
+      const c1 = addLinkedConv(s, 'merge-c1', '/tmp/x', source.id, 0);
+      const c2 = addLinkedConv(s, 'merge-c2', '/tmp/y', source.id, 1);
+      const movedBefore = Date.now();
+      const r = s.mergeProjects(source.id, target.id);
+      assert.equal(r.movedConversations, 2);
+      assert.equal(r.mergedDecisions, 3, '目标顺序在前，按 trim+去末尾标号去重后共 3 条');
+      assert.deepEqual(r.project.decisions, ['结论甲。', '共同结论', '结论乙。']);
+      assert.deepEqual(r.project.rejected, ['否决甲', '否决乙']);
+      assert.equal(r.project.progress, '源进展', 'updated_at 较新的源进展胜出');
+      assert.equal(r.project.nextStep, '目标下一步；源下一步');
+      assert.equal(r.project.state, '待验证', '状态保留目标');
+      assert.equal(r.project.workspace, '/w/target', 'workspace 保留目标');
+      assert.equal(r.state, '待验证');
+      assert.ok(r.project.updatedAt >= movedBefore, '目标 updated_at 应刷新');
+      assert.equal(s.getProject(source.id), null, '源事项应被删除');
+      for (const c of [c1, c2]) {
+        const row = s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(c.id);
+        assert.equal(row.project_id, target.id);
+        assert.equal(Number(row.project_locked), 1, '手动合并迁移的会话应锁定');
+      }
+      const pack = s.exportMemoryPack();
+      assert.equal(pack.version, 'mem0-memory-pack-v1');
+      assert.ok(Array.isArray(pack.memories) && Array.isArray(pack.projects));
+      const packed = pack.projects.find((p) => p.id === target.id);
+      assert.ok(packed, '记忆包应包含目标事项');
+      assert.deepEqual(packed.decisions, r.project.decisions);
+      assert.ok(!pack.projects.some((p) => p.id === source.id), '记忆包不应包含已删除的源事项');
+      s.close();
+    });
+
+    await t('2k 合并 workspace', '目标 workspace 为空：未被占用的源 workspace 可用；源为空则按 B2b 从迁移会话回填；被占用不填', () => {
+      const s = freshStore();
+      const t1 = s.saveProject({ name: '目标一' });
+      const s1 = s.saveProject({ name: '源一', workspace: '/w/merge-src' });
+      assert.equal(s.mergeProjects(s1.id, t1.id).project.workspace, '/w/merge-src');
+
+      const t2 = s.saveProject({ name: '目标二' });
+      const s2 = s.saveProject({ name: '源二', workspace: '/tmp' });
+      addLinkedConv(s, 'merge-ws-conv', '/w/from-conv', s2.id);
+      assert.equal(s.mergeProjects(s2.id, t2.id).project.workspace, '/w/from-conv', '源为泛化时按迁移会话 B2b 回填');
+
+      const t3 = s.saveProject({ name: '目标三' });
+      const s3 = s.saveProject({ name: '源三', workspace: '/w/occupied-source' });
+      s.saveProject({ name: '占用者二', workspace: '/w/occupied-source' });
+      assert.equal(s.mergeProjects(s3.id, t3.id).project.workspace, null, '被其他活跃事项占用的源目录不得写入');
+      s.close();
+    });
+
+    await t('2k 合并校验与回滚', '自合并/不存在/已结项报错；事务中途失败整体回滚', () => {
+      const s = freshStore();
+      const a = s.saveProject({ name: 'A 事项', decisions: ['A 结论'], nextStep: 'A 步' });
+      const b = s.saveProject({ name: 'B 事项', decisions: ['B 结论'], nextStep: 'B 步' });
+      const arch = s.saveProject({ name: '已结项', archived: true });
+      assert.throws(() => s.mergeProjects(a.id, a.id), /不能把事项合并到它自己/);
+      assert.throws(() => s.mergeProjects('missing', b.id), /源事项不存在/);
+      assert.throws(() => s.mergeProjects(a.id, 'missing'), /目标事项不存在/);
+      assert.throws(() => s.mergeProjects(arch.id, b.id), /源事项已结项/);
+      assert.throws(() => s.mergeProjects(a.id, arch.id), /目标事项已结项/);
+      assert.throws(() => s.mergeProjects('', ''), /不能为空/);
+
+      const moved = addLinkedConv(s, 'rollback-c', '/tmp/rb', a.id, 0);
+      const before = {
+        a: s.getProject(a.id), b: s.getProject(b.id),
+        conv: s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(moved.id),
+      };
+      const orig = s.db.prepare.bind(s.db);
+      s.db.prepare = (sql) => {
+        if (/^DELETE FROM projects WHERE id = \?$/.test(sql)) throw new Error('mock delete boom');
+        return orig(sql);
+      };
+      try {
+        assert.throws(() => s.mergeProjects(a.id, b.id), /mock delete boom/);
+      } finally {
+        s.db.prepare = orig;
+      }
+      assert.deepEqual(s.getProject(a.id), before.a, '回滚后源事项不变');
+      assert.deepEqual(s.getProject(b.id), before.b, '回滚后目标事项不变');
+      assert.deepEqual(s.db.prepare('SELECT project_id, project_locked FROM conversations WHERE id = ?').get(moved.id), before.conv,
+        '回滚后会话归属与锁标记不变');
+      s.close();
+    });
+
+    await t('2k 串行同名新建', '连续整理两条都返回 new 且同名：第二条归入第一条新建的事项，不重复新建', async () => {
+      const s = freshStore();
+      let calls = 0;
+      const fetchImpl = async () => {
+        calls++;
+        const content = JSON.stringify({
+          shortTitle: '同名事项会话', summary: '同一产品的两段对话', decisions: [], nextStep: '',
+          projectMatch: { action: 'new', newProjectName: '搭饭小馆同步引擎' }, pitfallCard: null,
+        });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_100_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      const c1 = addConvForT8(s, 'serial-a', 1_800_000_050_000);
+      const c2 = addConvForT8(s, 'serial-b', 1_800_000_060_000);
+      assert.ok(await org.organizeConversation(c1.id));
+      assert.equal(s.listProjects().length, 1);
+      const firstId = s.listProjects()[0].id;
+      assert.ok(await org.organizeConversation(c2.id));
+      assert.equal(s.listProjects().length, 1, '同名第二条不得重复新建');
+      assert.equal(s.getConversation(c2.id, { limit: 1 }).project_id, firstId);
+      assert.equal(calls, 2);
+      s.close();
+    });
+
+    await t('2k Prompt', 'buildOrganizePrompt：包含事项进展/当前会话目录/新规则关键句；无 workspace 参数不报错', async () => {
+      const prompt = buildOrganizePrompt(
+        [{ id: 'p1', name: '事项一', workspace: '/w/p1', state: '推进中', progress: '当前进展内容' }],
+        '用户：问题\n助手：回答',
+        '/w/current/dir',
+      );
+      for (const key of ['当前进展内容', '当前对话所在目录：/w/current/dir', '同一代码仓库', '同一持续演进产品',
+        '彼此独立的插件', '互不相干的专项任务', '语义最具体', '多轮推进', '日常零散独立问答']) {
+        assert.ok(prompt.includes(key), `prompt 应包含 ${key}`);
+      }
+      const old = buildOrganizePrompt([], '仅对话');
+      assert.ok(old.includes('当前对话所在目录：'), '未传 workspace 时按空串处理');
+
+      // 活跃事项 progress 的回退顺序与截断：progress > nextStep > 第一条 decisions，压成单行约 80 字
+      const s = freshStore();
+      const long = '长'.repeat(120);
+      s.saveProject({ name: '进展事项', progress: `第一行\n${long}` });
+      s.saveProject({ name: '下一步事项', nextStep: '回退下一步' });
+      s.saveProject({ name: '结论事项', decisions: ['回退第一条结论'] });
+      let captured = '';
+      const fetchImpl = async (url, opts) => {
+        captured = JSON.parse(opts.body).messages[1].content;
+        const content = JSON.stringify({ shortTitle: 't', summary: 's', projectMatch: { action: 'none' }, pitfallCard: null });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_200_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      const c = addConvForT8(s, 'prompt-conv', 1_800_000_150_000);
+      assert.ok(await org.organizeConversation(c.id));
+      const line = captured.split('\n').find((x) => x.startsWith('当前活跃推进事项：'));
+      assert.ok(line, 'prompt 应包含活跃事项列表');
+      const listed = JSON.parse(line.slice('当前活跃推进事项：'.length));
+      const byName = Object.fromEntries(listed.map((p) => [p.name, p.progress]));
+      assert.equal(byName['进展事项'], `第一行 ${long}`.slice(0, 80), 'progress 压成单行并截断约 80 字');
+      assert.equal(byName['下一步事项'], '回退下一步', 'progress 为空回退 nextStep');
+      assert.equal(byName['结论事项'], '回退第一条结论', 'nextStep 也为空时回退第一条 decisions');
+      assert.ok(!line.includes('\\n'), 'progress 中不应残留换行');
+      s.close();
+    });
+
+    await t('2k none 不解绑', 'AI 判为 none：已有归属的会话不变、不触发 B2b 回填', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '未回填事项' });
+      const c = addLinkedConv(s, 'none-keep', '/w/should-not-fill', p.id, 0);
+      const fetchImpl = async () => {
+        const content = JSON.stringify({ shortTitle: '无关问答', summary: '日常零散问答', projectMatch: { action: 'none' }, pitfallCard: null });
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => 1_800_000_300_000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      assert.ok(await org.organizeConversation(c.id));
+      assert.equal(s.getConversation(c.id, { limit: 1 }).project_id, p.id, 'action=none 不得解绑已有归属');
+      assert.equal(s.getProject(p.id).workspace, null, 'action=none 不应触发 B2b 回填');
+      s.close();
+    });
+
+    await t('2k 合并前查重读取最新列表', 'prompt 构造后库里新增同名事项：写库前重新读取，按 existing 命中而不是重复新建', () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      // 模拟 prompt 构造时列表为空，随后另一个会话抢先新建了同名事项
+      const newId = org._applyProjectMatch({ action: 'new', newProjectName: '最新同名事项' }, {});
+      const again = org._applyProjectMatch({ action: 'new', newProjectName: '最新同名 事项。' }, {});
+      assert.equal(again, newId);
+      assert.equal(s.listProjects().length, 1);
+      s.close();
+    });
+  }
+
+  // =====================================================================
+  // 2l. T9a-1 会话分类：agent_task / trivial / chat
+  // =====================================================================
+  {
+    const { classifyConversation, isFollowupSubstantive, scoreFirstMessage } = require(path.join(ROOT, 'src/main/classify'));
+    // 按需补足正文到 ≥300 字，只追加中性说明，保持首条既有特征原样
+    const pad = (text, n = 320) => {
+      let s = String(text);
+      while ([...s].length < n) s += '\n补充正文：这段说明只用于把首条补足到 300 字以上，不改变原有的工单与角色特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const S2 = pad([
+      '任务编号：T-002',
+      '目标：对应 Linear VAN-222（M0-2），在仓库根目录落盘锁定的 DESIGN.md …',
+      '范围：',
+      '- 只读参考输入：…',
+      '交付物：',
+    ].join('\n'));
+    const S3 = pad([
+      '请作为资深后端与数据架构师，对以下 GitHub 仓库进行深度代码审计…',
+      '【前置强约束（必读）】',
+      '1. 只读审计，不改代码。',
+      '【核心审查维度】',
+      '一致性与边界。',
+      '【输出格式】',
+      '按严重级别列表。',
+    ].join('\n'));
+    const S4 = pad([
+      '你是一位熟悉 Electron 和 Chrome 扩展性能的资深工程师。请审核我附上的源码…',
+      '一、产品背景',
+      '本地对话备份工具。',
+      '二、已经做过的优化',
+      '减少了主进程阻塞。',
+      '三、希望你重点看',
+      '插件桥与采集性能。',
+    ].join('\n'));
+    const first = (text) => [{ role: 'user', content: text }];
+    const withFollowups = (text, ...followups) => [
+      { role: 'user', content: text },
+      ...followups.map((x) => ({ role: 'user', content: x })),
+    ];
+
+    await t('2l classify', '4 个真实执行类首条 → agent_task（1/2 硬工单，3/4 软命中）', () => {
+      const expected = [[S1, true], [S2, true], [S3, false], [S4, false]];
+      for (const [text, hard] of expected) {
+        const r = classifyConversation(first(text));
+        assert.equal(r.kind, 'agent_task', text.slice(0, 30));
+        assert.equal(r.hard, hard);
+        assert.ok(r.score >= 2);
+      }
+    });
+
+    await t('2l classify', '附录 1 首条 + 各种续跑/附和后续 → 仍为 agent_task', () => {
+      for (const followup of [
+        '继续完成任务（任务文件 D:\\work\\tasks\\T-004-build-spike.md）',
+        '继续执行，如果报错就回滚',
+        '可以，按文档继续做不要改测试',
+        '继续',
+      ]) {
+        assert.equal(classifyConversation(withFollowups(S1, followup)).kind, 'agent_task', followup);
+      }
+    });
+
+    await t('2l classify', '硬工单：只有 1 条实质 + 2 条继续 → agent_task（实质 < 2）', () => {
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续', '继续')).kind, 'agent_task');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续')).kind, 'agent_task');
+    });
+
+    await t('2l classify', '硬工单：2 条实质追问且占后续 100% → chat', () => {
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？')).kind, 'chat');
+      // 2/4 = 50% 仍达到门槛；1/3 = 33% 不够
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？', '继续', '继续')).kind, 'chat');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '继续', '继续')).kind, 'agent_task');
+    });
+
+    await t('2l classify', '软命中：附录 4 首条 + 1 条追问 → chat；网页来源无后续 → chat', () => {
+      assert.equal(classifyConversation(withFollowups(S4, '为什么不用方案二？')).kind, 'chat');
+      assert.equal(classifyConversation(first(S4), { source: 'chatgpt-web' }).kind, 'chat');
+      assert.equal(classifyConversation(first(S3), { source: 'chatgpt-web' }).kind, 'agent_task', '有执行约束的网页来源不降权');
+    });
+
+    await t('2l classify', '首条 400 字普通需求（无特征）→ chat；<300 字即使有工单字段也不是 agent_task', () => {
+      assert.equal(classifyConversation(first('这是一段普通需求描述，需要实现一个列表页。'.repeat(20))).kind, 'chat');
+      const short = '任务编号：T-9\n目标：小任务\n范围：无\n验收标准：通过\n仅限工作区';
+      assert.ok([...short].length < 300);
+      assert.equal(scoreFirstMessage(short).hard, true, '工单特征本身满足硬工单计分');
+      assert.equal(classifyConversation(first(short)).kind, 'chat', '但正文不足 300 字仍不算 agent_task');
+    });
+
+    await t('2l classify', 'trivial：「你好」「谢谢」；含代码/路径/URL/附件/多轮/长回复都不是 trivial', () => {
+      assert.equal(classifyConversation([
+        { role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' },
+      ]).kind, 'trivial');
+      assert.equal(classifyConversation([
+        { role: 'user', content: '谢谢' }, { role: 'assistant', content: '不客气！' },
+      ]).kind, 'trivial');
+      assert.equal(classifyConversation([
+        { role: 'user', content: 'Electron 打包白屏怎么排查' }, { role: 'assistant', content: `${'排查过程。'.repeat(80)}\n\`\`\`js\nconsole.log(1)\n\`\`\`` },
+      ]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '这个怎么修' }], { strippedBlocks: 1 }).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '看下 D:\\work\\a.txt' }]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '看下 https://example.com/a' }]).kind, 'chat');
+      assert.equal(classifyConversation([{ role: 'user', content: '一' }, { role: 'user', content: '二' }, { role: 'user', content: '三' }]).kind, 'chat');
+    });
+
+    await t('2l classify', 'scoreFirstMessage：工单字段区分「验收/验收标准」「交付/交付物」，小节与角色、约束各计 1 分', () => {
+      const r = scoreFirstMessage([
+        '任务编号：T-1',
+        '**目标**：做一件事',
+        '## 范围：全仓库',
+        '- **验收标准**：通过',
+        '交付物：报告',
+        '【一】A',
+        '【二】B',
+        '【三】C',
+      ].join('\n'));
+      assert.deepEqual(r.fields.sort(), ['交付物', '任务编号', '目标', '范围', '验收标准'].sort());
+      assert.equal(r.fieldCount, 5);
+      assert.equal(r.fieldScore, 2);
+      assert.equal(r.sections, true);
+      assert.equal(r.role, false);
+      assert.equal(r.constraint, false);
+      assert.equal(r.score, 3);
+      assert.equal(scoreFirstMessage('你是一位工程师。\n仅限工作区').fieldCount, 0);
+      assert.equal(scoreFirstMessage('你是一位工程师。\n仅限工作区').score, 2);
+      assert.equal(scoreFirstMessage('目标：x').fieldScore, 1);
+      assert.equal(scoreFirstMessage('任务编号/目标/范围 都没有冒号').fieldScore, 0);
+    });
+
+    await t('2l classify', 'isFollowupSubstantive：续跑与短附和不算，问号/追问词/≥25 字算', () => {
+      assert.equal(isFollowupSubstantive('继续'), false);
+      assert.equal(isFollowupSubstantive('继续完成任务（任务文件 D:\\work\\tasks\\T-004.md）'), false);
+      assert.equal(isFollowupSubstantive('请继续'), false);
+      assert.equal(isFollowupSubstantive('可以，按文档继续做不要改测试'), false);
+      assert.equal(isFollowupSubstantive('为什么不用方案二？'), true);
+      assert.equal(isFollowupSubstantive('那 Windows 下权限怎么处理'), true);
+      assert.equal(isFollowupSubstantive('请把这段代码的边界条件、异常路径和并发行为都解释一遍'), true);
+      assert.equal(isFollowupSubstantive('`继续`'), false, '去掉反引号包裹内容后为空，按短附和');
+      assert.equal(isFollowupSubstantive('`继续` 这段代码）'), false, '剩余不足 25 字且无问号/追问词，按短附和');
+    });
+  }
+
+  // =====================================================================
+  // 2m. T9a-2 数据结构：sourceLocator 与采集游标路径一致
+  // =====================================================================
+  {
+    await t('2m T9a-2 定位', '本机采集把 setCursor 用的 file 原样作为 sourceLocator', async () => {
+      const store = freshStore();
+      const file = path.join(roots['claude-code'], '-t9a-locator', 'conv.jsonl');
+      write(file, [
+        j({ type: 'user', sessionId: 't9a-locator', cwd: '/home/me/proj', timestamp: ts(1), message: { role: 'user', content: '定位路径测试' } }),
+        j({ type: 'assistant', sessionId: 't9a-locator', timestamp: ts(2), message: { role: 'assistant', content: '收到' } }),
+      ].join('\n') + '\n');
+      const ing = new LocalIngestor(store, roots);
+      const orig = store.upsertConversation.bind(store);
+      let captured;
+      store.upsertConversation = (conv) => {
+        if (conv && conv.externalId === 't9a-locator') captured = conv.sourceLocator;
+        return orig(conv);
+      };
+      await ing.scanOnce();
+      assert.equal(captured, file, 'sourceLocator 必须与 setCursor 的 file 完全一致');
+      assert.ok(store.getCursor(file), 'setCursor 已写同一个路径');
+      store.close();
+    });
+
+    await t('2m T9a-2 定位', 'bridge.js 把网页 URL 作为 sourceLocator（取不到时留空）', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/bridge.js'), 'utf8');
+      assert.match(src, /sourceLocator:\s*sourceUrl/);
+      assert.match(src, /const sourceUrl = typeof c\.url === 'string' && \/\^https:\\\/\\\/\/\.test\(c\.url\)/);
+      const ingestSrc = fs.readFileSync(path.join(ROOT, 'src/main/ingest.js'), 'utf8');
+      assert.match(ingestSrc, /sourceLocator:\s*file/);
+    });
+  }
+
+  // =====================================================================
+  // 2n. T9a-3 采集拦截与已入库状态机
+  // =====================================================================
+  {
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const agentMsgs = (extra = []) => [{ role: 'user', content: S1 }, { role: 'assistant', content: '收到，开始执行。' }, ...extra];
+    const chatMsgs = [
+      { role: 'user', content: '我们讨论一下项目排期和风险。' },
+      { role: 'assistant', content: '好的，先拆解里程碑。' },
+      { role: 'user', content: '下周三之前能完成吗？' },
+      { role: 'assistant', content: '需要再确认依赖。' },
+    ];
+    const base = (source, externalId, extra = {}) => ({ source, externalId, ingestMethod: 'local', ...extra });
+
+    await t('2n 采集拦截', 'agent_task 新会话不入库、写 skipped（含来源/定位/首句/轮数/消息数）', () => {
+      const s = freshStore();
+      const conv = base('claude-code', 'agent-new', { sourceLocator: '/x/agent.jsonl' });
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(r.changed, false);
+      assert.equal(r.added, 0);
+      assert.equal(r.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 0);
+      const row = s.getSkippedConversation(r.id);
+      assert.equal(row.reason, 'auto_ingest');
+      assert.equal(row.source, 'claude-code');
+      assert.equal(row.source_locator, '/x/agent.jsonl');
+      assert.equal(row.user_turns, 1);
+      assert.equal(row.msg_count, 2);
+      assert.equal(row.first_line, S1.slice(0, 120));
+      assert.ok(row.title);
+      assert.ok(row.skipped_at > 0);
+      s.close();
+    });
+
+    await t('2n 采集拦截', '同一会话重复 upsert（ZCode/DimCode 整库重读）不会加回，也不新增 skipped 行', () => {
+      const s = freshStore();
+      const conv = base('dimcode', 'agent-repeat');
+      const a = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      const b = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(a.id, b.id);
+      assert.equal(b.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, 1);
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'auto_ingest 会话后续出现 2 条实质追问 → 放开并正常入库为 chat', () => {
+      const s = freshStore();
+      const conv = base('zcode', 'agent-wake');
+      const first = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.equal(first.skipped, 'agent_task');
+      const r = s.upsertConversation({
+        ...conv,
+        messages: agentMsgs([
+          { role: 'user', content: '为什么不用方案二？' },
+          { role: 'assistant', content: '方案二有兼容性问题。' },
+          { role: 'user', content: '那 Windows 下权限怎么处理？' },
+        ]),
+      });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(r.changed, true);
+      const row = s.getConversation(r.id, { limit: 100 });
+      assert.ok(row);
+      assert.equal(row.ai_kind, 'chat');
+      assert.equal(s.getSkippedConversation(r.id), null, '放行后删除 skipped 行');
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'auto_ingest 只多 1 条继续指令仍跳过（轮数变多但重判仍是执行记录）', () => {
+      const s = freshStore();
+      const conv = base('dimcode', 'agent-keep');
+      s.upsertConversation({ ...conv, messages: agentMsgs() });
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs([{ role: 'user', content: '继续' }]) });
+      assert.equal(r.skipped, 'agent_task');
+      const row = s.getSkippedConversation(r.id);
+      assert.equal(row.user_turns, 2);
+      assert.equal(row.msg_count, 3);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'manual_clean 永不回来（开关开/关都一样），且墓碑优先于 skipped', () => {
+      const s = freshStore();
+      const id = hash('codex', 'manual-clean');
+      s._writeSkippedRow({ id, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const r = s.upsertConversation({ ...base('codex', 'manual-clean'), messages: agentMsgs() });
+      assert.equal(r.skipped, 'agent_task');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+      s.setSkipAgentTasksEnabled(false);
+      const r2 = s.upsertConversation({ ...base('codex', 'manual-clean'), messages: agentMsgs() });
+      assert.equal(r2.skipped, 'agent_task', '开关关闭时 manual_clean 仍不回来');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, 0);
+
+      // 墓碑优先级：同 id 的 deleted_conversations 命中时返回 deleted，不落到 skipped
+      const tombConv = base('codex', 'tomb-skip');
+      const c = s.upsertConversation({ ...tombConv, messages: [{ role: 'user', content: '普通聊天问题' }, { role: 'assistant', content: '回答' }] });
+      s.deleteConversation(c.id);
+      s._writeSkippedRow({ id: c.id, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const r3 = s.upsertConversation({ ...tombConv, messages: [{ role: 'user', content: '普通聊天问题' }, { role: 'assistant', content: '回答' }] });
+      assert.equal(r3.skipped, 'deleted', '墓碑判断必须优先于 skipped');
+      s.close();
+    });
+
+    await t('2n 采集拦截', '开关关闭：auto_ingest / manual_clean 仍不回来，全新执行类会话正常入库且 ai_kind=chat', () => {
+      const s = freshStore();
+      const autoConv = base('zcode', 'sw-auto');
+      s.upsertConversation({ ...autoConv, messages: agentMsgs() });
+      const mcId = hash('codex', 'sw-manual');
+      s._writeSkippedRow({ id: mcId, source: 'codex', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      s.setSkipAgentTasksEnabled(false);
+      assert.equal(s.upsertConversation({ ...autoConv, messages: agentMsgs() }).skipped, 'agent_task');
+      assert.equal(s.upsertConversation({ ...base('codex', 'sw-manual'), messages: agentMsgs() }).skipped, 'agent_task');
+      const fresh = s.upsertConversation({ ...base('codex', 'sw-new-agent'), messages: agentMsgs() });
+      assert.notEqual(fresh.skipped, 'agent_task');
+      assert.equal(s.getConversation(fresh.id, { limit: 10 }).ai_kind, 'chat', '开关关闭时 agent_task 也写 chat');
+      s.close();
+    });
+
+    await t('2n 采集拦截', 'restored 的会话被 upsert 时正常入库，ai_kind 只取 trivial/chat', () => {
+      const s = freshStore();
+      const conv = base('claude-code', 'agent-restored', { sourceLocator: '/x/restored.jsonl' });
+      const first = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      s.db.prepare("UPDATE skipped_conversations SET reason = 'restored' WHERE id = ?").run(first.id);
+      const r = s.upsertConversation({ ...conv, messages: agentMsgs() });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(s.getConversation(r.id, { limit: 10 }).ai_kind, 'chat', 'agent_task 在 restored 分支视为 chat');
+      assert.equal(s.getSkippedConversation(first.id).reason, 'restored');
+      // 极短寒暄恢复后仍按 trivial 入库
+      const tExt = base('codex', 'trivial-restored');
+      const tId = hash('codex', 'trivial-restored');
+      s._writeSkippedRow({ id: tId, source: 'codex', reason: 'restored', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const tr = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'trivial');
+      s.close();
+    });
+
+    await t('2n 状态机', 'trivial 变长 → chat；chat 后来判 agent_task 只改 ai_kind、不删会话', () => {
+      const s = freshStore();
+      const tExt = base('codex', 'st-trivial');
+      const tr = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'trivial');
+      s.upsertConversation({ ...tExt, messages: [
+        { role: 'user', content: '你好' },
+        { role: 'assistant', content: '你好！有什么可以帮你？' },
+        { role: 'user', content: 'Electron 打包白屏怎么排查？' },
+        { role: 'assistant', content: `${'先看主进程日志与渲染进程控制台。'.repeat(20)}\n\`\`\`js\nconsole.log(1)\n\`\`\`` },
+      ] });
+      assert.equal(s.getConversation(tr.id, { limit: 10 }).ai_kind, 'chat');
+
+      const cExt = base('codex', 'st-chat-agent');
+      const c = s.upsertConversation({ ...cExt, messages: chatMsgs });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'chat');
+      const r = s.upsertConversation({ ...cExt, messages: agentMsgs() });
+      assert.notEqual(r.skipped, 'agent_task');
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'agent_task');
+      assert.ok(s.getConversation(c.id, { limit: 10 }), '绝不在采集中删除会话');
+      assert.ok(s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(c.id).n >= 2);
+      s.close();
+    });
+
+    await t('2n 状态机', 'agent_task 收到「继续」保持并推进水位；收到实质讨论 → chat', () => {
+      const s = freshStore();
+      const ext = base('codex', 'st-agent-keep');
+      const c = s.upsertConversation({ ...ext, messages: chatMsgs });
+      s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'agent_task');
+      s.upsertConversation({ ...ext, messages: agentMsgs([{ role: 'user', content: '继续' }]) });
+      let row = s.db.prepare('SELECT ai_kind, ai_msg_watermark, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'agent_task');
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count), '水位推进到当前消息数');
+      s.upsertConversation({ ...ext, messages: agentMsgs([
+        { role: 'user', content: '为什么不用方案二？' },
+        { role: 'assistant', content: '方案二不兼容。' },
+        { role: 'user', content: '那 Windows 下权限怎么处理？' },
+      ]) });
+      row = s.db.prepare('SELECT ai_kind FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'chat', '出现实质讨论后回到 chat');
+      s.close();
+    });
+
+    await t('2n 状态机', '锁定会话不改判 agent_task（trivial 变长例外可改 chat）', () => {
+      const s = freshStore();
+      const lExt = base('codex', 'st-locked');
+      const c = s.upsertConversation({ ...lExt, messages: chatMsgs });
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(c.id);
+      s.upsertConversation({ ...lExt, messages: agentMsgs() });
+      assert.equal(s.getConversation(c.id, { limit: 10 }).ai_kind, 'chat');
+
+      const tExt = base('codex', 'st-locked-trivial');
+      const t = s.upsertConversation({ ...tExt, messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }] });
+      s.db.prepare('UPDATE conversations SET summary_locked = 1 WHERE id = ?').run(t.id);
+      s.upsertConversation({ ...tExt, messages: [
+        { role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' },
+        { role: 'user', content: 'Electron 打包白屏怎么排查？' }, { role: 'assistant', content: '看日志。'.repeat(100) },
+      ] });
+      assert.equal(s.getConversation(t.id, { limit: 10 }).ai_kind, 'chat', 'trivial 变长即使锁定也允许改 chat');
+      s.close();
+    });
+  }
+
+  // =====================================================================
+  // 2o. T9a-4 AI 整理：候选排除、水位推进、模型会话类型与写库红线
+  // =====================================================================
+  {
+    const { AiOrganizer, buildOrganizePrompt, isValidOrganizeResult, normalizeConversationKind } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const T9A_NOW = 1_800_000_900_000;
+    const makeOrg = (store, content, now = T9A_NOW) => {
+      const requests = [];
+      const fetchImpl = async (url, opts) => {
+        requests.push(JSON.parse(opts.body));
+        const text = typeof content === 'function' ? content(store) : content;
+        const body = typeof text === 'string' ? text : JSON.stringify(text);
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: body } }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const org = new AiOrganizer({ store, fetchImpl, now: () => now, idleMs: 100, checkIntervalMs: 10 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      return { org, requests };
+    };
+    const chatMsgs = [
+      { role: 'user', content: '我们讨论一下这个项目的排期、依赖和风险，先拆里程碑再排人力。' },
+      { role: 'assistant', content: '好的，先把依赖列出来，再估算每个里程碑的工作量。' },
+    ];
+    const mkChat = (store, ext, updatedAt) => store.upsertConversation({
+      source: 'claude-code', externalId: ext, ingestMethod: 'local', updatedAt,
+      messages: chatMsgs,
+    });
+    const chatReply = {
+      conversationKind: 'chat', shortTitle: '模型标题', summary: '模型摘要', decisions: ['模型结论'],
+      nextStep: '模型下一步', projectMatch: { action: 'none' }, pitfallCard: null,
+    };
+
+    await t('2o 候选', '三个候选查询都排除 trivial / agent_task，只返回 chat', () => {
+      const s = freshStore();
+      const ids = {};
+      for (const kind of ['chat', 'trivial', 'agent_task']) {
+        const c = mkChat(s, `cand-${kind}`, T9A_NOW - 10_000);
+        s.db.prepare('UPDATE conversations SET ai_kind = ?, ai_organized_at = NULL, ai_msg_watermark = 0 WHERE id = ?').run(kind, c.id);
+        ids[kind] = c.id;
+      }
+      const idle = s.listAiIdleCandidates({ watermark: T9A_NOW - 60_000, idleBefore: T9A_NOW, limit: 50 });
+      assert.deepEqual(idle.map((x) => x.id), [ids.chat]);
+      const old = s.listAiOldCandidates({ watermark: T9A_NOW, limit: 50 });
+      assert.deepEqual(old.map((x) => x.id), [ids.chat]);
+      assert.equal(s.countAiOldCandidates(T9A_NOW), 1);
+      s.close();
+    });
+
+    await t('2o trivial', 'trivial 入库即推进水位、标记已整理、不计失败，后台不调模型', async () => {
+      const s = freshStore();
+      const c = s.upsertConversation({
+        source: 'codex', externalId: 'triv-ai', ingestMethod: 'local', updatedAt: T9A_NOW - 10_000,
+        messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！有什么可以帮你？' }],
+      });
+      let row = s.db.prepare('SELECT ai_kind, ai_msg_watermark, ai_organized_at, ai_fail_count, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(row.ai_kind, 'trivial');
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count));
+      assert.ok(row.ai_organized_at != null);
+      assert.equal(Number(row.ai_fail_count), 0);
+      const { org, requests } = makeOrg(s, chatReply);
+      await org.checkNow();
+      assert.equal(requests.length, 0, 'trivial 不调模型');
+      row = s.db.prepare('SELECT ai_msg_watermark, ai_fail_count, message_count FROM conversations WHERE id = ?').get(c.id);
+      assert.equal(Number(row.ai_msg_watermark), Number(row.message_count));
+      assert.equal(Number(row.ai_fail_count), 0);
+      s.close();
+    });
+
+    await t('2o 模型判 agent_task', '不写标题/摘要/事项/踩坑卡，只改 ai_kind 并推进水位，之后不再被捞出', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-agent', T9A_NOW - 3_600_000);
+      const before = s.getConversation(c.id, { limit: 1 });
+      const { org, requests } = makeOrg(s, {
+        conversationKind: 'agent_task', shortTitle: '不应写入', summary: '不应写入',
+        decisions: ['不应写入'], nextStep: '不应写入',
+        projectMatch: { action: 'new', newProjectName: '不应新建' },
+        pitfallCard: { title: '不应写卡', body: '不应写卡', tags: ['不该'] },
+      });
+      const r = await org.checkNow();
+      assert.equal(r, 1);
+      assert.equal(requests.length, 1);
+      const after = s.getConversation(c.id, { limit: 1 });
+      assert.equal(after.ai_kind, 'agent_task');
+      assert.equal(after.title, before.title, '不写标题');
+      assert.equal(after.summary, '', '不写摘要');
+      assert.equal(after.next_step, '', '不写下一步');
+      assert.equal(after.project_id, null, '不建事项');
+      assert.equal(s.listProjects().length, 0);
+      assert.equal(s.listMemories().length, 0, '不写踩坑卡');
+      assert.equal(Number(after.ai_msg_watermark), Number(after.message_count));
+      assert.equal(s.listAiOldCandidates({ watermark: T9A_NOW + 1, limit: 50 }).length, 0, '之后不再被捞出');
+      assert.equal(s.listAiIdleCandidates({ watermark: T9A_NOW - 2 * 3_600_000, idleBefore: T9A_NOW + 1, limit: 50 }).length, 0);
+      s.close();
+    });
+
+    await t('2o 锁定会话', '锁定会话忽略模型给的 agent_task，按 chat 原逻辑处理', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-locked', T9A_NOW - 3_600_000);
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(c.id);
+      const before = s.getConversation(c.id, { limit: 1 });
+      const { org } = makeOrg(s, {
+        conversationKind: 'agent_task', shortTitle: '不应改名', summary: '模型摘要',
+        decisions: ['结论'], nextStep: '下一步', projectMatch: { action: 'none' }, pitfallCard: null,
+      });
+      const r = await org.organizeConversation(c.id);
+      assert.ok(r);
+      const after = s.getConversation(c.id, { limit: 1 });
+      assert.equal(after.ai_kind, 'chat', '锁定会话不改判 agent_task');
+      assert.equal(after.title, before.title, 'title_locked 生效');
+      assert.equal(after.summary, '模型摘要', '其它 chat 字段照常写入');
+      assert.equal(after.next_step, '下一步');
+      s.close();
+    });
+
+    await t('2o 结果丢弃', '写入前会话已被清理 / 已进 skipped → 丢弃结果且不计失败', async () => {
+      const s = freshStore();
+      const c = mkChat(s, 'model-deleted', T9A_NOW - 3_600_000);
+      let bumps = 0;
+      const origBump = s.bumpAiFailCount.bind(s);
+      s.bumpAiFailCount = (id) => { bumps++; return origBump(id); };
+      const { org } = makeOrg(s, (store) => {
+        store.deleteConversation(c.id);
+        return chatReply;
+      });
+      assert.equal(await org.organizeConversation(c.id), null);
+      assert.equal(bumps, 0, '会话在请求期间被清理不计失败');
+
+      const c2 = mkChat(s, 'model-skipped', T9A_NOW - 3_600_000);
+      s._writeSkippedRow({ id: c2.id, source: 'claude-code', reason: 'manual_clean', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const { org: org2 } = makeOrg(s, chatReply);
+      assert.equal(await org2.organizeConversation(c2.id), null);
+      assert.equal(bumps, 0, '会话在 skipped 中也不计失败');
+      s.close();
+    });
+
+    await t('2o 候选与自动归属', '_autoAssignConversations 只处理普通会话', () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '工作区事项', workspace: '/w/t9a' });
+      const ids = {};
+      for (const kind of ['chat', 'trivial', 'agent_task']) {
+        const c = mkChat(s, `assign-${kind}`, T9A_NOW - 10_000);
+        s.db.prepare('UPDATE conversations SET workspace = ?, ai_kind = ?, project_id = NULL, project_locked = 0 WHERE id = ?')
+          .run('/w/t9a', kind, c.id);
+        ids[kind] = c.id;
+      }
+      assert.equal(s._autoAssignConversations(), 1);
+      const rows = Object.fromEntries(s.db.prepare('SELECT id, project_id FROM conversations').all().map((r) => [r.id, r.project_id]));
+      assert.equal(rows[ids.chat], p.id);
+      assert.equal(rows[ids.trivial], null);
+      assert.equal(rows[ids.agent_task], null);
+      s.close();
+    });
+
+    await t('2o prompt/校验', 'buildOrganizePrompt 输出 conversationKind 与 4 个示例；isValidOrganizeResult 接受合法/缺省、拒绝非法', () => {
+      const prompt = buildOrganizePrompt([], '对话原文');
+      assert.match(prompt, /"conversationKind": "chat" \| "trivial" \| "agent_task"/);
+      assert.match(prompt, /真人自己写的结构化长需求、随后亲自讨论的，是 chat/);
+      for (const i of [1, 2, 3, 4]) assert.match(prompt, new RegExp(`agent_task 示例 ${i}（截前 60 字）：`));
+      assert.ok(prompt.includes('任务编号：T-004'));
+      assert.ok(prompt.includes('你是一位熟悉 Electron'));
+      const base = { summary: '摘要' };
+      assert.equal(isValidOrganizeResult(base), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'agent_task' }), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'Agent_Task' }), true);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 'other' }), false);
+      assert.equal(isValidOrganizeResult({ ...base, conversationKind: 1 }), false);
+      assert.equal(normalizeConversationKind('trivial'), 'trivial');
+      assert.equal(normalizeConversationKind('unknown'), 'chat');
+      assert.equal(normalizeConversationKind(undefined), 'chat');
+    });
+  }
+
+  // =====================================================================
+  // 2p. T9a-5 清理旧执行记录：预览 / 备份 / 事务 / 已跳过记录
+  // =====================================================================
+  {
+    const { AiOrganizer } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const T9A5 = 1_800_001_000_000;
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const chatMsgs = (extra = '') => [
+      { role: 'user', content: `我们讨论一下项目的排期、依赖关系、风险和验收标准，然后再安排人力。${extra}` },
+      { role: 'assistant', content: '好的，先拆解里程碑再排人力。' },
+    ];
+    const mkAgent = (s, ext, extra = {}) => {
+      const c = s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(c.id);
+      return c.id;
+    };
+    const mkAgentByClassify = (s, ext, extra = {}) => {
+      const c = s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs() });
+      s.upsertConversation({ source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: [{ role: 'user', content: S1 }, { role: 'assistant', content: '执行中' }] });
+      return c.id;
+    };
+
+    await t('2p 预览', '候选 = ai_kind=agent_task ∪ chat 重跑分类；排除 trivial 与任一锁定；预览不改数据', async () => {
+      const s = freshStore();
+      const a = mkAgent(s, 'pv-agent', { workspace: '/w/pv' });
+      s.db.prepare('UPDATE conversations SET project_id = (SELECT id FROM projects LIMIT 1) WHERE id = ?').run(a);
+      const b = mkAgentByClassify(s, 'pv-classified');
+      const locked = mkAgent(s, 'pv-locked');
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(locked);
+      const triv = s.upsertConversation({ source: 'codex', externalId: 'pv-trivial', ingestMethod: 'local', messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }] });
+      const before = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages').get().n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      const list = await s.previewAgentTaskCleanup();
+      assert.deepEqual(list.map((x) => x.id).sort(), [a, b].sort());
+      assert.ok(!list.some((x) => x.id === locked), '锁定会话不在预览');
+      assert.ok(!list.some((x) => x.id === triv.id), 'trivial 不在预览');
+      const after = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages').get().n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      assert.deepEqual(after, before, '预览不改数据');
+      const item = list.find((x) => x.id === a);
+      assert.equal(item.source, 'claude-code');
+      assert.equal(item.firstLine, chatMsgs()[0].content.slice(0, 120));
+      assert.ok(item.messageCount >= 2);
+      assert.ok(item.updatedAt > 0);
+      assert.equal(item.projectId, null, '未挂事项时 projectId 为 null');
+      s.close();
+    });
+
+    await t('2p 清理', '备份含完整消息且条数一致；删除后写 manual_clean（project_id/backup_file）', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '清理事项' });
+      const id = mkAgent(s, 'cl-agent', { workspace: '/w/cl', url: 'https://example.com/c/1' });
+      s.db.prepare('UPDATE conversations SET project_id = ? WHERE id = ?').run(p.id, id);
+      // 加一条唯一正文，用于清理后的 FTS 断言
+      s.db.prepare('INSERT INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?,?,?,?,?,?)')
+        .run(hash(id, 'unique'), id, 99, 'user', '清理后不应搜到的唯一词 zzqqxxt9a', T9A5);
+      s.db.prepare('UPDATE conversations SET message_count = (SELECT COUNT(*) FROM messages WHERE conversation_id = ?) WHERE id = ?').run(id, id);
+      const expectedMsgs = s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n;
+      const backupExpected = dataDir();
+      const r = await s.cleanupAgentTasks([id]);
+      assert.equal(r.deleted, 1);
+      assert.match(r.backupFile, /^agent-tasks-[\w:.-]+\.json$/i);
+      const full = path.join(backupExpected, 'backups', r.backupFile);
+      assert.ok(fs.existsSync(full), `备份文件应存在：${full}`);
+      const pack = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const saved = pack.conversations.find((c) => c.id === id);
+      assert.ok(saved, '备份含该会话行');
+      assert.equal(saved.messages.length, expectedMsgs, '备份含全部消息');
+      assert.deepEqual(saved.messages.map((m) => m.seq), [...Array(expectedMsgs)].map((_, i) => i).slice(0, 2).concat([99]), '消息按 seq 有序');
+      assert.equal(s.getConversation(id, { limit: 200 }), null, '会话已删除');
+      assert.equal(s.search('zzqqxxt9a').length, 0, 'messages_fts 搜不到被删内容');
+      const sk = s.getSkippedConversation(id);
+      assert.equal(sk.reason, 'manual_clean');
+      assert.equal(sk.project_id, p.id);
+      assert.equal(sk.backup_file, r.backupFile);
+      assert.equal(sk.source_locator, 'https://example.com/c/1', '网页来源填 URL');
+      assert.equal(sk.msg_count, expectedMsgs);
+      assert.equal(sk.user_turns, 2, '清理时统计用户轮数');
+      // 事项 / 记忆不受影响
+      assert.ok(s.getProject(p.id));
+      s.close();
+    });
+
+    await t('2p 清理', '只删 conversations/messages，不删事项、踩坑卡、记忆', async () => {
+      const s = freshStore();
+      const p = s.saveProject({ name: '保留事项', progress: '进行中' });
+      const card = s.saveMemory({ group: '踩坑与经验库', title: '保留卡片', body: '内容', tags: ['SQLite'] });
+      const id = mkAgent(s, 'cl-keep', { workspace: '/w/keep' });
+      s.db.prepare('UPDATE conversations SET project_id = ? WHERE id = ?').run(p.id, id);
+      await s.cleanupAgentTasks([id]);
+      assert.ok(s.getProject(p.id), '事项必须保留');
+      assert.equal(s.getProject(p.id).progress, '进行中');
+      assert.equal(s.listMemories({ group: '踩坑与经验库' }).length, 1, '踩坑卡必须保留');
+      assert.equal(s.getMemory(card.id).title, '保留卡片');
+      s.close();
+    });
+
+    await t('2p 清理', '事务中途失败整体回滚：会话/消息/跳过记录都不变', async () => {
+      const s = freshStore();
+      const id = mkAgent(s, 'cl-rollback');
+      const before = {
+        conv: s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n,
+        msg: s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n,
+        skipped: s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n,
+      };
+      const orig = s.db.prepare.bind(s.db);
+      s.db.prepare = (sql) => {
+        const st = orig(sql);
+        if (String(sql).includes('INSERT INTO skipped_conversations')) {
+          st.run = () => { throw new Error('inject failure'); };
+        }
+        return st;
+      };
+      await assert.rejects(() => s.cleanupAgentTasks([id]), /inject failure/);
+      s.db.prepare = orig;
+      assert.ok(s.getConversation(id, { limit: 10 }), 'rollback 恢复成清理前的状态（会话仍存在）');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM conversations').get().n, before.conv);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM messages WHERE conversation_id = ?').get(id).n, before.msg);
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, before.skipped);
+      s.close();
+    });
+
+    await t('2p 清理', '备份条数校验不通过时中止、不删除（注入坏备份）', async () => {
+      const s = freshStore();
+      const id = mkAgent(s, 'cl-badbackup');
+      const origWrite = fs.writeFileSync;
+      fs.writeFileSync = (file, data, enc) => {
+        if (String(file).includes('agent-tasks-')) {
+          const obj = JSON.parse(String(data));
+          obj.conversations[0].messages = obj.conversations[0].messages.slice(0, 1);
+          return origWrite(file, JSON.stringify(obj), enc);
+        }
+        return origWrite(file, data, enc);
+      };
+      try {
+        await assert.rejects(() => s.cleanupAgentTasks([id]), /备份校验失败/);
+      } finally {
+        fs.writeFileSync = origWrite;
+      }
+      assert.ok(s.getConversation(id, { limit: 10 }), '校验失败不删除');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM skipped_conversations').get().n, 0);
+      s.close();
+    });
+
+    await t('2p 队列', 'AiOrganizer.pause 阻止新请求、等待在途一条结束；resume 后恢复队列', async () => {
+      const s = freshStore();
+      const c = s.upsertConversation({
+        source: 'claude-code', externalId: 'pause-conv', ingestMethod: 'local', updatedAt: T9A5 - 3_600_000,
+        messages: chatMsgs(),
+      });
+      let release = null;
+      let calls = 0;
+      const gate = new Promise((r) => { release = r; });
+      const fetchImpl = async () => {
+        calls++;
+        await gate;
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: 'S', projectMatch: { action: 'none' }, pitfallCard: null }) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      };
+      const org = new AiOrganizer({ store: s, fetchImpl, now: () => T9A5, idleMs: 100, checkIntervalMs: 10 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://example.com/v1', model: 'm', apiKey: 'test-key-1234567890' });
+      const p = org.organizeConversation(c.id);
+      const pauseP = org.pause();
+      let paused = false;
+      pauseP.then(() => { paused = true; });
+      await sleep(20);
+      assert.equal(paused, false, 'pause 必须等当前一条整理结束');
+      assert.equal(org.isPaused(), true, '暂停标记已立即生效');
+      release();
+      await p;
+      await pauseP;
+      assert.equal(paused, true);
+      const n = calls;
+      await org.checkNow();
+      assert.equal(calls, n, '暂停期间 checkNow 不再发请求');
+      org.resume();
+      assert.equal(org.isPaused(), false);
+      const c2 = s.upsertConversation({
+        source: 'claude-code', externalId: 'pause-conv-2', ingestMethod: 'local', updatedAt: T9A5 - 1_800_000,
+        messages: chatMsgs(),
+      });
+      await org.organizeConversation(c2.id);
+      assert.equal(calls > n, true, 'resume 后恢复领任务');
+      s.close();
+    });
+
+    await t('2p 队列', 'index.js：清理 IPC 在 try/finally 里 pause/resume，异常也恢复队列', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      const block = /ipcMain\.handle\('cleanupAgentTasks'[\s\S]*?\n  \}\);/.exec(src);
+      assert.ok(block, '应注册 cleanupAgentTasks IPC');
+      assert.match(block[0], /aiOrganizer\.pause\(\)/);
+      assert.match(block[0], /try \{[\s\S]*?store\.cleanupAgentTasks\(/);
+      assert.match(block[0], /finally \{[\s\S]*?aiOrganizer\.resume\(\)/);
+      assert.match(block[0], /state = fullState\(\)/, '清理后推送最新状态');
+    });
+
+    await t('2p 已跳过列表', '只列 auto_ingest / manual_clean，按时间倒序，含分页与总数', async () => {
+      const s = freshStore();
+      s._writeSkippedRow({ id: 'sk-a', source: 'claude-code', reason: 'auto_ingest', title: '自动跳过', firstLine: '首句A', userTurns: 1, msgCount: 2, skippedAt: 1000 });
+      s._writeSkippedRow({ id: 'sk-b', source: 'chatgpt-web', reason: 'manual_clean', title: '已清理', firstLine: '首句B', userTurns: 2, msgCount: 4, skippedAt: 2000 });
+      s._writeSkippedRow({ id: 'sk-c', source: 'codex', reason: 'restored', title: '已恢复', firstLine: '首句C', userTurns: 1, msgCount: 2, skippedAt: 3000 });
+      assert.equal(s.countSkippedConversations(), 2);
+      const page = s.listSkippedConversations({ limit: 1, offset: 0 });
+      assert.equal(page.length, 1);
+      assert.equal(page[0].id, 'sk-b', '按 skipped_at 倒序');
+      const page2 = s.listSkippedConversations({ limit: 1, offset: 1 });
+      assert.equal(page2[0].id, 'sk-a');
+      assert.ok(![...page, ...page2].some((x) => x.id === 'sk-c'), 'restored 不列出');
+      assert.equal(page[0].reason, 'manual_clean');
+      assert.ok(page[0].sourceLocator !== undefined && page[0].firstLine && page[0].skippedAt);
+      s.close();
+    });
+
+    await t('2p 计数', 'conversationKindCounts 按来源统计 trivial / agent_task', () => {
+      const s = freshStore();
+      const a = s.upsertConversation({ source: 'claude-code', externalId: 'cnt-a', ingestMethod: 'local', messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'trivial' WHERE id = ?").run(a.id);
+      const b = s.upsertConversation({ source: 'codex', externalId: 'cnt-b', ingestMethod: 'local', messages: chatMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(b.id);
+      s.upsertConversation({ source: 'codex', externalId: 'cnt-c', ingestMethod: 'local', messages: chatMsgs() });
+      assert.deepEqual(s.conversationKindCounts({}), { trivial: 1, agentTask: 1 });
+      assert.deepEqual(s.conversationKindCounts({ sources: ['codex'] }), { trivial: 0, agentTask: 1 });
+      s.close();
+    });
+  }
+
+  // =====================================================================
+  // 2q. T9a-6 恢复抓取：备份写回 / 删游标重扫 / 网页提示 / 预览排除
+  // =====================================================================
+  {
+    const pad = (text) => {
+      let s = String(text);
+      while ([...s].length < 320) s += '\n补充正文：这是一段普通的需求说明，用于把首条补足到 300 字以上，不保留其它特征。';
+      return s;
+    };
+    const S1 = pad([
+      '任务编号：T-004',
+      '目标：完成 Linear VAN-224（M0-4 Build Spike），验证构建链路…',
+      '范围：',
+      '- 可新增/可修改（仅限工作区 D:\\work\\glint）…',
+      '验收标准：构建通过且产物能启动。',
+    ].join('\n'));
+    const agentMsgs = () => [{ role: 'user', content: S1 }, { role: 'assistant', content: '收到，开始执行。' }];
+
+    await t('2q 恢复', 'manual_clean 从备份写回完整会话，ai_kind 只取 trivial/chat，file_cursors 不删', async () => {
+      const s = freshStore();
+      const id = s.upsertConversation({
+        source: 'claude-code', externalId: 'restore-manual', ingestMethod: 'local', sourceLocator: '/x/restore-manual.jsonl',
+        messages: [
+          { role: 'user', content: '普通会话讨论项目排期与验收标准，先拆里程碑再排人力，最后确认交付时间。' },
+          { role: 'assistant', content: '好的，先列依赖。' },
+        ],
+      }).id;
+      // 同一会话随后变成执行记录，再清理；游标是清理前的原文件游标
+      s.upsertConversation({ source: 'claude-code', externalId: 'restore-manual', ingestMethod: 'local', sourceLocator: '/x/restore-manual.jsonl', messages: agentMsgs() });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(id);
+      s.setCursor('/x/restore-manual.jsonl', 'claude-code', 123, 456);
+      const beforeMsgs = s.getConversation(id, { limit: 100 }).messages.map((m) => `${m.seq}:${m.role}:${m.content}`);
+      const r = await s.cleanupAgentTasks([id]);
+      s.db.prepare('INSERT OR REPLACE INTO deleted_conversations(id, msg_count, deleted_at) VALUES (?, ?, ?)').run(id, 2, 1);
+      assert.equal(s.getSkippedConversation(id).reason, 'manual_clean');
+      const back = s.restoreSkipped(id);
+      assert.equal(back.restored, 'backup');
+      assert.equal(s.getSkippedConversation(id).reason, 'restored', 'skipped 行保留并改 restored');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM deleted_conversations WHERE id = ?').get(id).n, 0, '墓碑被删除');
+      const conv = s.getConversation(id, { limit: 200 });
+      assert.ok(conv, '从备份写回会话');
+      assert.equal(conv.ai_kind, 'chat', '执行类会话恢复后按 chat 处理');
+      assert.deepEqual(conv.messages.map((m) => `${m.seq}:${m.role}:${m.content}`), beforeMsgs, '全部消息原样写回');
+      assert.ok(s.getCursor('/x/restore-manual.jsonl'), 'manual_clean 从备份恢复不删 file_cursors');
+      assert.equal((await s.previewAgentTaskCleanup()).some((x) => x.id === id), false, '恢复后预览不再列出');
+      s.close();
+    });
+
+    await t('2q 恢复', 'auto_ingest 恢复：删 source_locator 对应游标并返回 rescan；之后 upsert 正常入库', () => {
+      const s = freshStore();
+      const ext = { source: 'zcode', externalId: 'restore-auto', ingestMethod: 'local', sourceLocator: '/z/db.sqlite' };
+      const first = s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.equal(first.skipped, 'agent_task');
+      s.setCursor('/z/db.sqlite', 'zcode', 999, 888);
+      s.db.prepare('INSERT OR REPLACE INTO deleted_conversations(id, msg_count, deleted_at) VALUES (?, ?, ?)').run(first.id, 2, 1);
+      const r = s.restoreSkipped(first.id);
+      assert.equal(r.restored, 'rescan');
+      assert.equal(r.source, 'zcode');
+      assert.equal(s.getCursor('/z/db.sqlite'), null, '游标被删除，下一轮会重读原文件');
+      assert.equal(s.getSkippedConversation(first.id).reason, 'restored');
+      assert.equal(s.db.prepare('SELECT COUNT(*) n FROM deleted_conversations WHERE id = ?').get(first.id).n, 0);
+      const again = s.upsertConversation({ ...ext, messages: agentMsgs() });
+      assert.notEqual(again.skipped, 'agent_task');
+      assert.equal(s.getConversation(again.id, { limit: 10 }).ai_kind, 'chat');
+      s.close();
+    });
+
+    await t('2q 恢复', '网页来源返回 web（不改游标）；无备份的 manual_clean 走删游标重扫', () => {
+      const s = freshStore();
+      s._writeSkippedRow({ id: 'web-1', source: 'chatgpt-web', sourceLocator: 'https://chatgpt.com/c/1', reason: 'auto_ingest', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      const web = s.restoreSkipped('web-1');
+      assert.equal(web.restored, 'web');
+      assert.equal(s.getSkippedConversation('web-1').reason, 'restored');
+
+      // manual_clean 但备份文件不存在 → 退回 rescan 并删游标
+      s._writeSkippedRow({ id: 'mc-2', source: 'codex', sourceLocator: '/file/mc2.jsonl', reason: 'manual_clean', backupFile: 'not-exists-123.json', userTurns: 1, msgCount: 2, skippedAt: 1 });
+      s.setCursor('/file/mc2.jsonl', 'codex', 1, 1);
+      const r = s.restoreSkipped('mc-2');
+      assert.equal(r.restored, 'rescan');
+      assert.equal(s.getCursor('/file/mc2.jsonl'), null);
+      s.close();
+    });
+
+    await t('2q 记录页', 'listConversations 按 aiKind 过滤；搜索包含 trivial、永远不含 agent_task', () => {
+      const s = freshStore();
+      const triv = s.upsertConversation({
+        source: 'codex', externalId: 'rec-triv', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '排序词' }, { role: 'assistant', content: '好的' }],
+      });
+      assert.equal(s.getConversation(triv.id, { limit: 1 }).ai_kind, 'trivial');
+      const agent = s.upsertConversation({
+        source: 'codex', externalId: 'rec-agent', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '排序词执行记录讨论' }, { role: 'assistant', content: '收到' }],
+      });
+      s.db.prepare("UPDATE conversations SET ai_kind = 'agent_task' WHERE id = ?").run(agent.id);
+      const chat = s.upsertConversation({
+        source: 'codex', externalId: 'rec-chat', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '这是普通会话，讨论排序词和项目排期，内容足够长不会被判成极短寒暄。' }, { role: 'assistant', content: '好的' }],
+      });
+      assert.equal(s.getConversation(chat.id, { limit: 1 }).ai_kind, 'chat');
+      assert.deepEqual(s.listConversations({ aiKind: 'visible' }).map((x) => x.id), [chat.id]);
+      assert.deepEqual(s.listConversations({ aiKind: 'with-trivial' }).map((x) => x.id).sort(), [triv.id, chat.id].sort());
+      assert.equal(s.listConversations({}).length, 3, '不传 aiKind 保持全量（兼容其它调用方）');
+      const hits = s.search('排序词').map((x) => x.conversationId).sort();
+      assert.deepEqual(hits, [chat.id, triv.id].sort(), '短会话可搜，执行记录不出现');
+      // 标题/摘要元数据命中也排除执行记录
+      s.db.prepare("UPDATE conversations SET title = '排序词执行记录标题' WHERE id = ?").run(agent.id);
+      const meta = s.search('排序词').map((x) => x.conversationId);
+      assert.ok(!meta.includes(agent.id), '元数据命中也不含 agent_task');
+      s.close();
+    });
+
+    await t('2q 恢复', 'index.js：rescan 后立即触发一次采集扫描，web / backup 不强扫', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      const block = /ipcMain\.handle\('restoreSkippedConversation'[\s\S]*?\n  \}\);/.exec(src);
+      assert.ok(block, '应有 restoreSkippedConversation IPC');
+      assert.match(block[0], /store\.restoreSkipped\(id\)/);
+      assert.match(block[0], /restored === 'rescan'[\s\S]*?ingestor\.scanOnce\(\)/);
+      assert.match(block[0], /state = fullState\(\)/);
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {
@@ -6300,6 +7637,786 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.match(main, /mcp\?\.close\(\)/);
       assert.match(main, /bridge\?\.close\(\)/);
       assert.match(main, /store\.close\(\)/);
+    });
+  }
+
+  // =====================================================================
+  // T9b-1. 踩坑库纯函数：标签枚举 / 归一化 / 打分 / 截断
+  // =====================================================================
+  {
+    const {
+      PITFALL_PRIMARY_TAGS, PITFALL_TAG_ALIASES,
+      normalizeTagKey, normalizePrimaryTag, primaryTagOf, normalizeCardTags,
+      titleKeywords, scoreCandidate, clipBody,
+    } = require(path.join(ROOT, 'src/main/pitfall'));
+
+    await t('T9b-1 枚举', '主标签枚举固定 15 项且顺序稳定；别名表是对象', () => {
+      assert.deepEqual(PITFALL_PRIMARY_TAGS, [
+        'Electron', 'Node.js', 'SQLite', 'Git', 'GitHub/CI', 'Windows', 'macOS/Linux',
+        'Chrome 扩展', '前端/CSS', '构建打包', '网络/代理', 'Python', 'AI/Prompt',
+        '性能与测试', '其他',
+      ]);
+      assert.equal(PITFALL_PRIMARY_TAGS.length, 15);
+      assert.equal(typeof PITFALL_TAG_ALIASES, 'object');
+      assert.ok(!Array.isArray(PITFALL_TAG_ALIASES));
+    });
+
+    await t('T9b-1 归一化', 'normalizeTagKey：trim / 小写 / 去空白与 . - _ /', () => {
+      assert.equal(normalizeTagKey('  Node.js  '), 'nodejs');
+      assert.equal(normalizeTagKey('NODE-JS'), 'nodejs');
+      assert.equal(normalizeTagKey('GitHub / Actions'), 'githubactions');
+      assert.equal(normalizeTagKey('我的 项目_名.A'), '我的项目名a');
+      assert.equal(normalizeTagKey('网络\u3000代理'), '网络代理');
+      assert.equal(normalizeTagKey(null), '');
+      assert.equal(normalizeTagKey(undefined), '');
+    });
+
+    await t('T9b-1 主标签', 'normalizePrimaryTag：枚举 / 全部指定别名 / 未知返回 null', () => {
+      const cases = {
+        'Node.js': 'Node.js', nodejs: 'Node.js', node: 'Node.js', npm: 'Node.js',
+        sqlite3: 'SQLite', 'node:sqlite': 'SQLite',
+        github: 'GitHub/CI', actions: 'GitHub/CI', ci: 'GitHub/CI', 'github actions': 'GitHub/CI',
+        'chrome扩展': 'Chrome 扩展', 'chrome extension': 'Chrome 扩展', 浏览器扩展: 'Chrome 扩展',
+        浏览器插件: 'Chrome 扩展', 扩展: 'Chrome 扩展',
+        css: '前端/CSS', html: '前端/CSS', 前端: '前端/CSS', react: '前端/CSS', vue: '前端/CSS',
+        打包: '构建打包', 'electron-builder': '构建打包', build: '构建打包', 安装包: '构建打包',
+        网络: '网络/代理', 代理: '网络/代理', proxy: '网络/代理', vpn: '网络/代理',
+        mac: 'macOS/Linux', macos: 'macOS/Linux', linux: 'macOS/Linux',
+        win: 'Windows', windows11: 'Windows', powershell: 'Windows',
+        prompt: 'AI/Prompt', llm: 'AI/Prompt', ai: 'AI/Prompt', 模型: 'AI/Prompt',
+        性能: '性能与测试', 测试: '性能与测试', test: '性能与测试',
+        git: 'Git', python: 'Python', pip: 'Python', electron: 'Electron',
+        '  WINDOWS  ': 'Windows',
+        ' 未知标签 ': null,
+        '': null,
+        null: null,
+      };
+      for (const [input, expected] of Object.entries(cases)) {
+        assert.equal(normalizePrimaryTag(input), expected, `别名归一化失败：${String(input)}`);
+      }
+    });
+
+    await t('T9b-1 主标签', 'primaryTagOf：tags[0] 失败依次试 tags[1..]，全失败→其他', () => {
+      assert.equal(primaryTagOf({ tags: ['Windows'] }), 'Windows');
+      assert.equal(primaryTagOf({ tags: ['unknown', 'npm'] }), 'Node.js');
+      assert.equal(primaryTagOf({ tags: ['unknown', 'also-unknown', 'SQLite'] }), 'SQLite');
+      assert.equal(primaryTagOf({ tags: ['unknown'] }), '其他');
+      assert.equal(primaryTagOf({ tags: [] }), '其他');
+      assert.equal(primaryTagOf({ tags: 'not-array' }), '其他');
+      assert.equal(primaryTagOf(null), '其他');
+    });
+
+    await t('T9b-1 卡片标签', 'normalizeCardTags：主标签第 0 位、去重、去项目名、最多 3 个', () => {
+      assert.deepEqual(
+        normalizeCardTags(['unknown', 'NodeJS', 'node.js', '  npm ', 'Windows', 'extra'], { projectNames: [] }),
+        ['Node.js', 'unknown', 'Windows'],
+        '主标签非首位时仍提升到 0；按 key 去重；同一主标签的别名不再作补充；最多 3 个'
+      );
+      assert.deepEqual(
+        normalizeCardTags(['Windows', '我的项目', 'SQLite'], { projectNames: ['我的 项目'] }),
+        ['Windows', 'SQLite'],
+        '项目名按 normalizeTagKey 比较后必须去掉'
+      );
+      assert.deepEqual(
+        normalizeCardTags(['我的项目', 'SQLite'], { projectNames: ['我的项目'] }),
+        ['SQLite'],
+        '首个标签是项目名时，主标签顺延到下一个合法值'
+      );
+      assert.deepEqual(normalizeCardTags(['未知'], { projectNames: [] }), ['其他', '未知'], '没有合法主标签时兜底为「其他」，自由标签保留为补充');
+      assert.deepEqual(normalizeCardTags([], {}), ['其他']);
+      assert.deepEqual(normalizeCardTags(null), ['其他']);
+      // 补充标签里的重复枚举值不再重复出现
+      assert.deepEqual(normalizeCardTags(['Electron', 'electron', 'Electron'], {}), ['Electron']);
+    });
+
+    await t('T9b-1 打分', 'titleKeywords：英文≥3字母、中文 2 字滑窗、去虚词；scoreCandidate 权重 3/2', () => {
+      const kw = titleKeywords('Electron 打包后白屏怎么排查 npm 报错');
+      assert.ok(kw.includes('electron'));
+      assert.ok(kw.includes('打包'));
+      assert.ok(kw.includes('白屏'));
+      assert.ok(kw.includes('npm'));
+      assert.ok(!kw.includes('怎么'), '常见虚词应被过滤');
+      assert.ok(!kw.includes('报错'), '泛化词应被过滤');
+      assert.ok(!kw.includes('ab'), '少于 3 个字母的英文词不参与');
+
+      // 1 个重叠标签 ×3 + 2 个关键词命中 ×2 = 7
+      assert.equal(scoreCandidate(
+        { title: 'Electron beta', tags: ['Electron'] },
+        { title: 'Electron beta crash', body: '', tags: ['electron'] }
+      ), 7);
+      // 中文 2 字滑窗：打包 / 白屏 都命中旧卡标题与正文
+      assert.equal(scoreCandidate(
+        { title: '打包白屏', tags: [] },
+        { title: '打包后白屏', body: '' }
+      ), 4);
+      // 2 个重叠标签 ×3 + 0 关键词 = 6
+      assert.equal(scoreCandidate(
+        { title: '完全不同的英文标题', tags: ['Node.js', 'Windows'] },
+        { title: '无关内容', body: '', tags: ['nodejs', 'windows'] }
+      ), 6);
+      assert.equal(scoreCandidate({ title: '完全无关', tags: ['Git'] }, { title: '另一个问题', body: '内容' }), 0);
+      assert.equal(scoreCandidate({ title: '', tags: [] }, { title: '', body: '' }), 0);
+      // 只比较旧卡正文前 300 字：300 字之后才出现的关键词不算命中
+      const old = { title: '无关标题', body: `${'x'.repeat(300)} Electron白屏` };
+      assert.equal(scoreCandidate({ title: 'Electron 白屏', tags: [] }, old), 0);
+    });
+
+    await t('T9b-1 截断', 'clipBody：≤max 原样；超长头 700 + 省略符 + 尾 700 且保住结尾', () => {
+      assert.equal(clipBody('short', 1500), 'short');
+      const exact = 'a'.repeat(1500);
+      assert.equal(clipBody(exact), exact, '正好等于 max 不截断');
+      const body = `${'头'.repeat(1000)}${'尾'.repeat(1000)}`;
+      const clipped = clipBody(body);
+      assert.equal(clipped.length, 1403);
+      assert.ok(clipped.startsWith('头'.repeat(700)));
+      assert.ok(clipped.endsWith('尾'.repeat(700)));
+      assert.ok(clipped.includes('\n…\n'));
+      assert.equal(clipBody('', 10), '');
+      assert.equal(clipBody(null), '');
+      const custom = clipBody('z'.repeat(500), 100);
+      assert.ok(custom.length <= 100, '自定义 max 不能超限');
+      assert.ok(custom.includes('\n…\n'));
+      assert.equal(clipBody('abcdef', 2), 'ab', 'max 小于省略符时直接截断');
+      assert.equal(clipBody('abcdef', 0), '');
+    });
+  }
+
+  // =====================================================================
+  // T9b-2. 入库门槛：只收通用经验；主标签枚举 + 项目名不作为标签
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, buildOrganizePrompt, AI_PITFALL_GROUP,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+    const { PITFALL_PRIMARY_TAGS } = require(path.join(ROOT, 'src/main/pitfall'));
+
+    await t('T9b-2 prompt', 'pitfallCard 说明：只收通用经验、项目专属 bug 改写 addedDecisions、body 三段、tags 枚举', () => {
+      const prompt = buildOrganizePrompt([], '用户：测试\n助手：测试');
+      assert.match(prompt, /换个项目也用得上/);
+      assert.match(prompt, /只和当前项目代码有关的 bug/);
+      assert.match(prompt, /不出卡/);
+      assert.match(prompt, /改写进 projectMatch\.addedDecisions/);
+      assert.match(prompt, /现象 → 根因 → 解决/);
+      assert.ok(prompt.includes('现象：…\\n根因：…\\n解决：…'), 'body 必须固定三段（JSON 示例里保留转义符）');
+      assert.match(prompt, /tags\[0\] 必须从主标签枚举中选/);
+      assert.match(prompt, /tags\[1\.\.2\] 可自由补充/);
+      assert.match(prompt, /禁止用项目名、仓库名作标签/);
+      for (const tag of PITFALL_PRIMARY_TAGS) {
+        assert.ok(prompt.includes(tag), `prompt 必须列出主标签：${tag}`);
+      }
+    });
+
+    await t('T9b-2 入库门槛', '项目专属 bug：pitfallCard=null 时不出卡，结论进对应事项 addedDecisions', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '页面排版专项', decisions: ['已有结论'] });
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 't9b2-project-only', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '设置页按钮都挤在一起了，怎么修' }, { role: 'assistant', content: '那个列表容器少了 min-width，补上就好了' }],
+      });
+      const org = new AiOrganizer({ store: s });
+      const result = await org._applyOrganization(conv, {
+        summary: '设置页按钮错位已修复',
+        projectMatch: {
+          action: 'existing',
+          projectId: proj.id,
+          addedDecisions: ['按钮错位 → 容器少 min-width → 补 min-width'],
+        },
+        pitfallCard: null,
+      }, 2);
+      assert.ok(result);
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 0, '只与当前项目代码有关的 bug 不得出卡');
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论', '按钮错位 → 容器少 min-width → 补 min-width']);
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).project_id, proj.id);
+      s.close();
+    });
+
+    await t('T9b-2 标签清洗', '非法主标签落库为「其他」；项目名标签被去掉；总数最多 3 个', async () => {
+      const s = freshStore();
+      s.saveProject({ name: 'mem0 桌面端' });
+      const org = new AiOrganizer({ store: s });
+      const invalid = await org._applyPitfallCard({ id: 'conv-invalid-tag' }, {
+        title: '非法主标签示例', body: '现象：a\n根因：b\n解决：c', tags: ['NoSuchTag'],
+      });
+      assert.equal(invalid.tags[0], '其他');
+
+      const cleaned = await org._applyPitfallCard({ id: 'conv-project-tag' }, {
+        title: '项目名标签示例', body: '现象：a\n根因：b\n解决：c',
+        tags: ['SQLite', 'mem0 桌面端', 'Windows', 'Node.js', '多余标签'],
+      });
+      assert.deepEqual(cleaned.tags, ['SQLite', 'Windows', 'Node.js'], '项目名去掉、最多 3 个');
+      assert.ok(!cleaned.tags.some((t) => t.replace(/\s+/g, '').toLowerCase() === 'mem0桌面端'));
+      for (const group of ['个人与职业背景', '协作与沟通准则', '环境与工作流']) {
+        assert.equal(s.listMemories({ group }).length, 0, `${group} 必须 0 写入`);
+      }
+      s.close();
+    });
+  }
+
+  // =====================================================================
+  // T9b-3. 两步相似合并：标题精确 → 候选打分 → 轻量模型合并
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, AI_PITFALL_GROUP, buildPitfallMergePrompt, PITFALL_MERGE_CANDIDATE_LIMIT,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+
+    const addPitCard = (s, over = {}) => s.saveMemory({
+      group: AI_PITFALL_GROUP,
+      title: 'Electron 打包白屏',
+      body: '现象：打包后白屏\n根因：loadFile 路径写死\n解决：改成 __dirname 相对路径，命令 electron-builder --win',
+      tags: ['Electron', '构建打包'],
+      sourceIds: ['old-conv'],
+      originLabel: 'AI 自动沉淀',
+      ...over,
+    });
+
+    await t('T9b-3 合并', '合法 mergeInto：更新原卡、标题保留旧卡、旧正文进 superseded、标签与来源并集', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      org.callChat = async () => JSON.stringify({
+        mergeInto: old.id,
+        mergedBody: '现象：打包后白屏\n根因：loadFile 路径写死，页面加载失败\n解决：改成 __dirname 相对路径；补充 loadFile 用 __dirname 并验证 electron-builder --win',
+        mergedTags: ['Windows'],
+      });
+      const merged = await org._applyPitfallCard({ id: 'new-conv-1' }, {
+        title: 'Electron 打包后页面空白',
+        body: '现象：白屏\n根因：路径问题\n解决：loadFile 用 __dirname',
+        tags: ['Electron'],
+      });
+      assert.ok(merged);
+      assert.equal(merged.id, old.id, '合并必须更新原卡而不是新建');
+      const pits = s.listMemories({ group: AI_PITFALL_GROUP });
+      assert.equal(pits.length, 1);
+      assert.equal(pits[0].title, 'Electron 打包白屏', '标题保留旧卡');
+      assert.match(pits[0].body, /loadFile 路径写死/, '旧正文具体细节仍在');
+      assert.match(pits[0].body, /electron-builder --win/, '旧命令仍在');
+      assert.match(pits[0].body, /补充 loadFile/, '新正文细节也进入合并结果');
+      assert.equal(pits[0].superseded, old.body, '旧 body 必须进 superseded');
+      assert.deepEqual(pits[0].tags, ['Electron', '构建打包', 'Windows'], '旧标签 ∪ mergedTags ∪ 新标签并清洗');
+      assert.deepEqual(pits[0].sourceIds, ['old-conv', 'new-conv-1'], '来源 id 并集');
+    });
+
+    await t('T9b-3 合并', '非法 mergeInto / 非 JSON / 空正文：一律新建，不丢当前结果', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      const replies = [
+        JSON.stringify({ mergeInto: 'not-in-candidates', mergedBody: 'x', mergedTags: [] }),
+        '这不是 JSON',
+        JSON.stringify({ mergeInto: '', mergedBody: 'x', mergedTags: [] }),
+      ];
+      let n = 0;
+      org.callChat = async () => replies[n++];
+      for (let i = 0; i < replies.length; i++) {
+        const r = await org._applyPitfallCard({ id: `new-conv-bad-${i}` }, {
+          title: `Electron 打包白屏 ${'变体'[i]}${i}`,
+          body: `现象：打包白屏 ${i}\n根因：路径 ${i}\n解决：用 __dirname ${i}`,
+          tags: ['Electron'],
+        });
+        assert.ok(r, `第 ${i + 1} 次非法返回也应新建成功`);
+      }
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 1 + replies.length, '全部新建，原卡不被覆盖');
+      assert.equal(n, 3, '有候选时每次都应尝试一次轻量合并调用');
+    });
+
+    await t('T9b-3 合并', '最高分 0：直接新建且不调模型（计数桩验证）', async () => {
+      const s = freshStore();
+      addPitCard(s, { title: 'Python pip 安装超时', body: '现象：安装超时\n根因：镜像源慢\n解决：换清华源', tags: ['Python'] });
+      const org = new AiOrganizer({ store: s });
+      let calls = 0;
+      org.callChat = async () => { calls++; return JSON.stringify({ mergeInto: null }); };
+      const r = await org._applyPitfallCard({ id: 'new-conv-zero' }, {
+        title: 'Electron 窗口透明失效', body: '现象：透明失效\n根因：vibrancy 配置\n解决：改用 backgroundMaterial', tags: ['Electron'],
+      });
+      assert.ok(r);
+      assert.equal(calls, 0, '最高分 0 时绝不调模型');
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 2);
+    });
+
+    await t('T9b-3 合并', '第二步抛错：新建成功且 organizeConversation 整体成功，不计整理失败', async () => {
+      const s = freshStore();
+      addPitCard(s);
+      const base = 1_700_000_950_000;
+      const conv = s.upsertConversation({
+        source: 'claude-code', externalId: 't9b3-throw', ingestMethod: 'local',
+        createdAt: base - 1000, updatedAt: base,
+        messages: [{ role: 'user', content: 'Electron 打包后白屏怎么排查' }, { role: 'assistant', content: 'loadFile 路径改成 __dirname 就行' }],
+      });
+      const org = new AiOrganizer({ store: s, now: () => base + 1000 });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'm', apiKey: 'test-key-1234567890' });
+      let calls = 0;
+      org.callChat = async () => {
+        calls++;
+        if (calls === 1) {
+          return JSON.stringify({
+            summary: 'Electron 打包白屏已定位',
+            projectMatch: { action: 'none' },
+            pitfallCard: { title: 'Electron 打包后白屏排查', body: '现象：白屏\n根因：loadFile 路径\n解决：改用 __dirname', tags: ['Electron'] },
+          });
+        }
+        throw new Error('merge call boom');
+      };
+      const r = await org.organizeConversation(conv.id);
+      assert.ok(r, '第二步失败不得让本次整理失败');
+      assert.ok(r.pitfallCardId, '应回退为新建卡片');
+      assert.equal(calls, 2, '先整理调用，再一次合并调用');
+      assert.equal(s.listMemories({ group: AI_PITFALL_GROUP }).length, 2);
+      assert.equal(s.getConversation(conv.id, { limit: 1 }).ai_organized_at, base + 1000, '水位与整理时间照常推进');
+      assert.equal(Number(s.getConversation(conv.id, { limit: 1 }).ai_fail_count), 0, '不计整理失败');
+      assert.equal(org._lastFailTransient, false);
+    });
+
+    await t('T9b-3 合并', 'mergedBody 过短：退回「旧 body + 补充 + 新 body」', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      org.callChat = async () => JSON.stringify({ mergeInto: old.id, mergedBody: '太短', mergedTags: [] });
+      const newBody = '现象：白屏\n根因：路径\n解决：__dirname';
+      const merged = await org._applyPitfallCard({ id: 'new-conv-short' }, {
+        title: 'Electron 打包白屏问题', body: newBody, tags: ['Electron'],
+      });
+      assert.equal(merged.body, `${old.body}\n\n补充：${newBody}`, '低于 max(旧,新) 50% 时按拼接兜底');
+      assert.equal(merged.superseded, old.body);
+    });
+
+    await t('T9b-3 候选', '候选正文传完整正文的 1500 字截断版（头 700 + 尾 700），不是前 300 字', async () => {
+      const s = freshStore();
+      const head = 'HEAD_SHOULD_APPEAR' + 'h'.repeat(700);
+      const middle = 'MIDDLE_SHOULD_NOT_APPEAR'.repeat(10);
+      const tail = 't'.repeat(700) + 'TAIL_SHOULD_APPEAR';
+      const oldBody = head + middle + tail;
+      assert.ok(oldBody.length > 1500);
+      addPitCard(s, { body: oldBody });
+      const org = new AiOrganizer({ store: s });
+      let prompt = '';
+      org.callChat = async (messages) => {
+        prompt = messages[1].content;
+        return JSON.stringify({ mergeInto: null });
+      };
+      await org._applyPitfallCard({ id: 'new-conv-clip' }, {
+        title: 'Electron 打包白屏 排查', body: '现象：x\n根因：y\n解决：z', tags: ['Electron'],
+      });
+      assert.ok(prompt.includes('HEAD_SHOULD_APPEAR'), '候选头 700 字应送入');
+      assert.ok(prompt.includes('TAIL_SHOULD_APPEAR'), '候选尾 700 字应送入');
+      assert.ok(!prompt.includes('MIDDLE_SHOULD_NOT_APPEAR'), '中间超长部分应被截掉');
+      assert.ok(prompt.includes('"mergeInto"'), 'prompt 必须声明返回结构');
+      assert.match(prompt, /同一个问题、同一根因/);
+    });
+
+    await t('T9b-3 标题精确', '标题 trim 后完全相同：沿用原合并逻辑且不调模型', async () => {
+      const s = freshStore();
+      const old = addPitCard(s);
+      const org = new AiOrganizer({ store: s });
+      let calls = 0;
+      org.callChat = async () => { calls++; return '{}'; };
+      const r = await org._applyPitfallCard({ id: 'new-conv-same' }, {
+        title: '  Electron 打包白屏  ', body: '现象：新\n根因：新\n解决：新', tags: ['Electron'],
+      });
+      assert.equal(calls, 0, '标题精确命中不调模型');
+      assert.equal(r.id, old.id);
+      assert.match(r.superseded, /loadFile 路径写死/, '正文变化时旧正文进 superseded');
+      assert.deepEqual(r.sourceIds, ['old-conv', 'new-conv-same']);
+    });
+
+    await t('T9b-3 候选', '候选最多 15 张、只保留得分 >0，按分数倒序', async () => {
+      const s = freshStore();
+      const org = new AiOrganizer({ store: s });
+      for (let i = 0; i < 20; i++) {
+        addPitCard(s, {
+          title: `Electron 打包白屏 变体 ${i}`,
+          body: `现象：白屏 ${i}\n根因：路径 ${i}\n解决：__dirname ${i}`,
+          tags: ['Electron'],
+          sourceIds: [],
+        });
+      }
+      // 一张完全无关的卡永远不进候选
+      addPitCard(s, { title: 'Python pip 安装超时', body: '现象：超时\n根因：源慢\n解决：换源', tags: ['Python'] });
+      const candidates = org._pitfallMergeCandidates({ title: 'Electron 打包白屏 新', body: '', tags: ['Electron'] });
+      assert.equal(candidates.length, PITFALL_MERGE_CANDIDATE_LIMIT);
+      assert.equal(PITFALL_MERGE_CANDIDATE_LIMIT, 15);
+      assert.ok(candidates.every((m) => m.tags.includes('Electron')));
+      const prompt = buildPitfallMergePrompt({ title: '新', body: '', tags: [] }, candidates);
+      assert.ok(prompt.includes(candidates[0].id));
+    });
+  }
+
+  // =====================================================================
+  // T9b-4. 主进程给 listMemories 结果补 primaryTag（前端只消费一份枚举）
+  // =====================================================================
+  {
+    await t('T9b-4 主进程', 'listMemories / getMemory 返回 primaryTag：别名按枚举归一，无标签或未知标签→其他', () => {
+      const s = freshStore();
+      const g = '踩坑与经验库';
+      const a = s.saveMemory({ group: g, title: '别名卡', body: '正文', tags: ['nodejs'] });
+      const b = s.saveMemory({ group: g, title: '未知卡', body: '正文', tags: ['奇怪标签'] });
+      const c = s.saveMemory({ group: g, title: '无标签卡', body: '正文', tags: [] });
+      assert.equal(a.primaryTag, 'Node.js');
+      assert.equal(b.primaryTag, '其他');
+      assert.equal(c.primaryTag, '其他');
+      const byTitle = Object.fromEntries(s.listMemories({ group: g }).map((m) => [m.title, m]));
+      assert.equal(byTitle['别名卡'].primaryTag, 'Node.js');
+      assert.equal(s.getMemory(a.id).primaryTag, 'Node.js');
+      // tags 原数组保持不变，primaryTag 只是派生字段
+      assert.deepEqual(a.tags, ['nodejs']);
+      s.close();
+    });
+
+    await t('T9b-4 preset', 'index.js 踩坑库 presetTags 使用枚举里的常用值', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      assert.match(src, /'踩坑与经验库': \{ icon: 'bulb', copyLabel: '复制本页', presetTags: \['Windows', 'Electron', 'SQLite', '网络\/代理'\] \}/);
+      assert.ok(!src.includes("'采集与前端'"), '旧的非枚举标签应从 presetTags 移除');
+    });
+  }
+
+  // =====================================================================
+  // T9b-5. 整理旧踩坑库：备份校验 / 分桶 / 草稿预览 / 逐批应用 / 从备份恢复
+  // =====================================================================
+  {
+    const {
+      AiOrganizer, AI_PITFALL_GROUP, PITFALL_CLEANUP_CHUNK,
+      normalizePitfallCleanupResult, buildPitfallCleanupPrompt,
+    } = require(path.join(ROOT, 'src/main/ai-organizer'));
+
+    const addPit = (s, title, tags, body, extra = {}) => s.saveMemory({
+      group: AI_PITFALL_GROUP, title, body: body || `现象：${title}\n根因：根因\n解决：解决`, tags: tags || ['Windows'],
+      sourceIds: [], originLabel: 'AI 自动沉淀', ...extra,
+    });
+    const emptyOps = () => JSON.stringify({ merge: [], toProject: [], delete: [] });
+    const mkCleanupOrg = (s, chat) => {
+      const org = new AiOrganizer({ store: s });
+      org.saveConfig({ enabled: true, provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'mock', apiKey: 'test-key-1234567890' });
+      if (chat) org.callChat = chat;
+      return org;
+    };
+    const isClassify = (messages) => String(messages && messages[1] && messages[1].content).includes('主标签归类助手');
+    const isCleanup = (messages) => String(messages && messages[1] && messages[1].content).includes('踩坑与经验库的整理助手');
+
+    await t('T9b-5 结果校验', 'normalizePitfallCleanupResult：非法 id / 冲突优先级 merge>toProject>delete / 无效事项保留 / 正文过短兜底', () => {
+      const cards = [
+        { id: 'a', title: 'A', body: '现象：a\n根因：ra\n解决：sa', tags: ['Windows'] },
+        { id: 'b', title: 'B', body: '现象：b\n根因：rb\n解决：sb', tags: ['Windows'] },
+        { id: 'c', title: 'C', body: '短', tags: ['Windows'] },
+      ];
+      const projects = [{ id: 'p1', name: '目标事项' }];
+      const out = normalizePitfallCleanupResult({
+        merge: [{ keepId: 'a', mergeIds: ['b', 'not-in-batch'], mergedBody: '', newTags: ['SQLite'] }],
+        toProject: [{ id: 'a', projectId: 'p1', decision: '冲突卡' }, { id: 'c', projectId: 'missing', decision: '无效事项' }],
+        delete: ['b', 'a', 'ghost'],
+      }, cards, projects);
+      assert.deepEqual(out.merge.map((m) => [m.keepId, m.mergeIds]), [['a', ['b']]]);
+      assert.match(out.merge[0].mergedBody, /现象：a/);
+      assert.match(out.merge[0].mergedBody, /现象：b/, 'mergedBody 为空时拼接双方正文');
+      assert.deepEqual(out.toProject, [], 'a 已并入、c 的事项不存在 → 都改为保留');
+      assert.deepEqual(out.delete, [], 'b/a 已被 merge 占用、ghost 不在本批 → 全部丢弃');
+      assert.ok(out.conflicts.some((x) => x.id === 'not-in-batch' && x.from === 'merge' && x.reason === 'id-not-in-batch'));
+      assert.ok(out.conflicts.some((x) => x.id === 'c' && x.reason === 'project-not-found'));
+      assert.ok(out.conflicts.some((x) => x.id === 'ghost'));
+    });
+
+    await t('T9b-5 prompt', '单批 prompt 传 clipBody(1500) 正文与 sourceIds 事项信息，并要求保留现象/根因/解决', () => {
+      const long = `${'头'.repeat(900)}MIDDLE${'尾'.repeat(900)}`;
+      const prompt = buildPitfallCleanupPrompt([{
+        id: 'c1', title: '标题', body: long, tags: ['Windows'], projectId: 'p1', projectName: '事项甲',
+      }]);
+      assert.match(prompt, /"projectId":"p1"/);
+      assert.match(prompt, /事项甲/);
+      assert.ok(prompt.includes('现象：…\\n根因：…\\n解决：…'));
+      assert.ok(!prompt.includes('MIDDLE'), '正文必须 clipBody 到 1500（中间截掉）');
+    });
+
+    await t('T9b-5 备份', '备份写 pitfall-*.json 并回读校验踩坑卡数量；校验失败中止整理', async () => {
+      const s = freshStore();
+      addPit(s, '备份卡一', ['Windows']);
+      addPit(s, '备份卡二', ['Windows']);
+      s.saveMemory({ group: '个人与职业背景', title: '非踩坑卡', body: 'x' });
+      const org = mkCleanupOrg(s);
+      const b = org.backupPitfallLibrary();
+      assert.equal(b.ok, true);
+      assert.equal(b.count, 2);
+      assert.ok(b.file.includes(`${path.sep}backups${path.sep}pitfall-`));
+      const pack = JSON.parse(fs.readFileSync(b.file, 'utf8'));
+      assert.equal(pack.version, 'mem0-memory-pack-v1');
+      assert.equal(pack.memories.filter((m) => m.group === AI_PITFALL_GROUP).length, 2);
+      assert.equal(org._verifyPitfallBackupFile(b.file, 2), true);
+      assert.equal(org._verifyPitfallBackupFile(b.file, 1), false, '数量不一致必须校验失败');
+      const bad = path.join(path.dirname(b.file), 'pitfall-bad.json');
+      fs.writeFileSync(bad, JSON.stringify({ version: 'mem0-memory-pack-v1', memories: [] }));
+      assert.equal(org._verifyPitfallBackupFile(bad, 2), false);
+
+      org.backupPitfallLibrary = () => ({ ok: false, error: '备份回读校验失败' });
+      let calls = 0;
+      org.callChat = async () => { calls++; return emptyOps(); };
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.ok, false);
+      assert.equal(r.status, 'aborted');
+      assert.equal(calls, 0, '备份失败必须在调模型/分桶前中止');
+      assert.equal(s.listPitfallDrafts({}).length, 0);
+      s.close();
+    });
+
+    await t('T9b-5 分桶', '本地 primaryTagOf 直接入桶；剩余只发 id/title/oldTags 归类；非法值→其他', async () => {
+      const s = freshStore();
+      const a = addPit(s, 'Windows 卡', ['Windows']);
+      const b = addPit(s, '模型归类卡', ['奇怪标签'], '现象：不该发给归类模型的正文UNIQUE\n根因：r\n解决：s');
+      const c = addPit(s, '非法归类卡', [], '现象：c\n根因：r\n解决：s');
+      let classifyPrompt = '';
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) {
+          classifyPrompt = messages[1].content;
+          return JSON.stringify({ [b.id]: 'SQLite', [c.id]: '根本不存在的标签' });
+        }
+        return emptyOps();
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      const byBucket = Object.fromEntries(r.buckets.map((x) => [x.bucket, x.count]));
+      assert.equal(byBucket.Windows, 1);
+      assert.equal(byBucket.SQLite, 1);
+      assert.equal(byBucket['其他'], 1);
+      assert.ok(classifyPrompt.includes(b.id));
+      assert.ok(classifyPrompt.includes('奇怪标签'));
+      assert.ok(!classifyPrompt.includes('不该发给归类模型的正文UNIQUE'), '归类请求不得发送正文');
+      s.close();
+    });
+
+    await t('T9b-5 分桶', '归类网络失败：本批暂归「其他」并在预览注明；整理本身不失败', async () => {
+      const s = freshStore();
+      addPit(s, '未知卡一', ['??']);
+      addPit(s, '未知卡二', ['??']);
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) throw new Error('network down');
+        return emptyOps();
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.buckets.find((x) => x.bucket === '其他').count, 2);
+      assert.ok(r.notes.some((n) => n.includes('标签归类失败') && n.includes('其他')));
+      assert.equal(r.drafts.length, 1, '两张卡仍会进一个整理批次');
+      s.close();
+    });
+
+    await t('T9b-5 切块', '同桶 >40 张按标题排序切批，一张卡只进一个批次；45 张 = 40 + 5', async () => {
+      const s = freshStore();
+      const ids = [];
+      for (let i = 0; i < 45; i++) ids.push(addPit(s, `Windows 卡 ${String(i).padStart(2, '0')}`, ['Windows']).id);
+      const org = mkCleanupOrg(s, async () => emptyOps());
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.batchTotal, 2);
+      assert.equal(r.drafts.length, 2);
+      assert.deepEqual(r.drafts.map((d) => d.cardCount), [40, 5]);
+      const seen = r.drafts.flatMap((d) => (d.merge || []).length ? [] : []);
+      assert.deepEqual(seen, []);
+      const allIds = [];
+      for (const d of r.drafts) {
+        const draft = s.getPitfallDraft(d.batchId);
+        allIds.push(...draft.cardIds.map((x) => x.id));
+      }
+      assert.equal(new Set(allIds).size, 45, '一张卡只能出现在一个批次');
+      assert.equal(allIds.length, 45);
+      assert.ok(r.drafts.every((d) => d.bucket === 'Windows'));
+      assert.equal(PITFALL_CLEANUP_CHUNK, 40);
+      const all = org.applyAllPitfallCleanup(r.runId);
+      assert.equal(all.applied, 2);
+      assert.equal(all.preview.status, 'done');
+      s.close();
+    });
+
+    await t('T9b-5 预览应用', '预览显示合并前后标题/事项名/删除标题；应用一批写库并删除并入卡，事项结论追加', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '目标事项甲', decisions: ['已有结论'] });
+      const keep = addPit(s, '合并保留卡', ['Windows', 'Electron'], '现象：旧现象\n根因：旧根因\n解决：旧解决', { sourceIds: ['old-conv'] });
+      const merged = addPit(s, '被并入卡', ['Windows'], '现象：被并入现象\n根因：被并入根因\n解决：被并入解决', { sourceIds: ['merged-conv'] });
+      const move = addPit(s, '移入事项卡', ['Windows']);
+      const del = addPit(s, '删除卡', ['Windows']);
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isClassify(messages)) throw new Error('不应有归类调用');
+        return JSON.stringify({
+          merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：旧现象+被并入现象\n根因：旧根因+被并入根因\n解决：旧解决+被并入解决', newTags: ['SQLite'] }],
+          toProject: [{ id: move.id, projectId: proj.id, decision: '移入结论：现象 → 根因 → 解决' }],
+          delete: [del.id],
+        });
+      });
+      const r = await org.startPitfallCleanup();
+      assert.equal(r.status, 'preview');
+      assert.equal(r.drafts.length, 1);
+      const d = r.drafts[0];
+      assert.equal(d.merge.length, 1);
+      assert.equal(d.merge[0].keepTitle, '合并保留卡');
+      assert.deepEqual(d.merge[0].mergeTitles, ['被并入卡']);
+      assert.equal(d.toProject[0].projectName, '目标事项甲');
+      assert.deepEqual(d.delete.map((x) => x.title), ['删除卡']);
+
+      const applied = org.applyPitfallCleanupBatch(d.batchId);
+      assert.equal(applied.ok, true);
+      const kept = s.getMemory(keep.id);
+      assert.match(kept.body, /旧现象\+被并入现象/);
+      assert.match(kept.body, /旧根因\+被并入根因/);
+      assert.equal(kept.superseded, '现象：旧现象\n根因：旧根因\n解决：旧解决');
+      assert.deepEqual(kept.tags, ['Windows', 'Electron', 'SQLite']);
+      assert.deepEqual(kept.sourceIds, ['old-conv', 'merged-conv']);
+      assert.equal(s.getMemory(merged.id), null);
+      assert.equal(s.getMemory(move.id), null);
+      assert.equal(s.getMemory(del.id), null);
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论', '移入结论：现象 → 根因 → 解决']);
+      assert.equal(applied.preview.drafts[0].status, 'applied');
+      assert.equal(applied.preview.counts.applied, 1);
+      s.close();
+    });
+
+    await t('T9b-5 丢弃', '逐批丢弃：状态 discarded、不删任何卡；已丢弃批次不能再应用', async () => {
+      const s = freshStore();
+      const card = addPit(s, '待丢弃卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => emptyOps());
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      const out = org.discardPitfallCleanupBatch(batchId);
+      assert.equal(out.ok, true);
+      assert.equal(out.preview.drafts[0].status, 'discarded');
+      assert.ok(s.getMemory(card.id), '丢弃不动卡片');
+      const again = org.applyPitfallCleanupBatch(batchId);
+      assert.equal(again.ok, false);
+      assert.equal(again.reason, 'status');
+      s.close();
+    });
+
+    await t('T9b-5 过期', '应用前卡片被修改：该批标记过期、不应用、提示重跑；其它卡不变', async () => {
+      const s = freshStore();
+      const keep = addPit(s, '过期保留卡', ['Windows']);
+      const merged = addPit(s, '过期并入卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：x\n根因：y\n解决：z', newTags: [] }],
+        toProject: [], delete: [],
+      }));
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      s.db.prepare('UPDATE memories SET body = ?, updated_at = updated_at + 1 WHERE id = ?').run('用户刚改过', merged.id);
+      const applied = org.applyPitfallCleanupBatch(batchId);
+      assert.equal(applied.ok, false);
+      assert.equal(applied.stale, true);
+      assert.ok(applied.changedIds.includes(merged.id));
+      assert.equal(s.getMemory(keep.id).body, '现象：过期保留卡\n根因：根因\n解决：解决', '整批不应用');
+      assert.equal(s.getMemory(merged.id).body, '用户刚改过', '被改卡片保持用户版本');
+      assert.equal(s.getPitfallDraft(batchId).status, 'discarded');
+      s.close();
+    });
+
+    await t('T9b-5 回滚', '应用事务中途注入错误：整体回滚，草稿仍 ready，卡片与事项都不变', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '回滚事项', decisions: ['原结论'] });
+      const keep = addPit(s, '回滚保留卡', ['Windows']);
+      const merged = addPit(s, '回滚并入卡', ['Windows']);
+      const move = addPit(s, '回滚移入卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: keep.id, mergeIds: [merged.id], mergedBody: '现象：新\n根因：新\n解决：新', newTags: [] }],
+        toProject: [{ id: move.id, projectId: proj.id, decision: '回滚新结论' }],
+        delete: [],
+      }));
+      const r = await org.startPitfallCleanup();
+      const batchId = r.drafts[0].batchId;
+      s.db.exec(`CREATE TRIGGER pit_block_delete BEFORE DELETE ON memories WHEN old.id = '${merged.id}' BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+      assert.throws(() => org.applyPitfallCleanupBatch(batchId), /boom/);
+      s.db.exec('DROP TRIGGER pit_block_delete');
+      assert.equal(s.getMemory(keep.id).body, '现象：回滚保留卡\n根因：根因\n解决：解决');
+      assert.equal(s.getMemory(keep.id).superseded, '');
+      assert.ok(s.getMemory(merged.id));
+      assert.ok(s.getMemory(move.id));
+      assert.deepEqual(s.getProject(proj.id).decisions, ['原结论']);
+      assert.equal(s.getPitfallDraft(batchId).status, 'ready');
+      s.close();
+    });
+
+    await t('T9b-5 去重', 'toProject 结论与事项已有 decisions 归一化去重；无效 projectId / 冲突 id 保留卡片并记入草稿', async () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '去重事项', decisions: ['已有结论 A'] });
+      const c1 = addPit(s, '结论重复卡', ['Windows']);
+      const c2 = addPit(s, '无效事项卡', ['Windows']);
+      const c3 = addPit(s, '冲突卡', ['Windows']);
+      const org = mkCleanupOrg(s, async () => JSON.stringify({
+        merge: [{ keepId: c3.id, mergeIds: [c2.id], mergedBody: '现象：x\n根因：y\n解决：z', newTags: [] }],
+        toProject: [
+          { id: c1.id, projectId: proj.id, decision: ' 已有结论A。' },
+          { id: c2.id, projectId: 'not-exist', decision: '应保留' },
+        ],
+        delete: [c2.id],
+      }));
+      const r = await org.startPitfallCleanup();
+      const d = r.drafts[0];
+      assert.equal(d.toProject.length, 1);
+      assert.deepEqual(d.delete, [], 'c2 已被 merge 占用，delete 冲突丢弃');
+      assert.ok(d.conflicts.length >= 2);
+      org.applyPitfallCleanupBatch(d.batchId);
+      assert.deepEqual(s.getProject(proj.id).decisions, ['已有结论 A'], '归一化后同一句不重复追加');
+      assert.equal(s.getMemory(c1.id), null, '移入事项后原卡删除');
+      assert.equal(s.getMemory(c2.id), null, '合并且删除');
+      assert.ok(s.getMemory(c3.id), '保留卡仍在');
+      s.close();
+    });
+
+    await t('T9b-5 续跑', '批次网络失败：停在断点 paused 并记 note；恢复网络后 resume 继续且不重复已有草稿', async () => {
+      const s = freshStore();
+      for (let i = 0; i < 45; i++) addPit(s, `续跑卡 ${String(i).padStart(2, '0')}`, ['Windows']);
+      let fail = true;
+      const org = mkCleanupOrg(s, async (messages) => { if (isCleanup(messages)) throw new Error('net down'); return emptyOps(); });
+      const first = await org.startPitfallCleanup();
+      assert.equal(first.status, 'paused');
+      assert.ok(first.notes.some((n) => n.includes('整理中断')));
+      assert.equal(first.drafts.length, 0);
+      fail = false;
+      org.callChat = async () => emptyOps();
+      const second = await org.resumePitfallCleanup();
+      assert.equal(second.status, 'preview');
+      assert.equal(second.drafts.length, 2);
+      assert.equal(fail, false);
+      s.close();
+    });
+
+    await t('T9b-5 暂停', '暂停在批次之间生效；resume 从断点继续，不重复调用已完成批次', async () => {
+      const s = freshStore();
+      for (let i = 0; i < 45; i++) addPit(s, `暂停卡 ${String(i).padStart(2, '0')}`, ['Windows']);
+      let batchCalls = 0;
+      const org = mkCleanupOrg(s, async (messages) => {
+        if (isCleanup(messages)) {
+          batchCalls++;
+          if (batchCalls === 1) org.pausePitfallCleanup();
+        }
+        return emptyOps();
+      });
+      const paused = await org.startPitfallCleanup();
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.drafts.length, 1);
+      assert.equal(batchCalls, 1);
+      const resumed = await org.resumePitfallCleanup();
+      assert.equal(resumed.status, 'preview');
+      assert.equal(resumed.drafts.length, 2);
+      assert.equal(batchCalls, 2, '已完成的批次不重复调用');
+      s.close();
+    });
+
+    await t('T9b-5 恢复', '从备份恢复只动踩坑分组：卡片按原 id 写回、其他分组完全不变、事项结论不撤回', () => {
+      const s = freshStore();
+      const proj = s.saveProject({ name: '恢复事项', decisions: ['备份前结论'] });
+      const a = addPit(s, '备份踩坑 A', ['Windows'], '现象：a\n根因：r\n解决：s', { sourceIds: ['ca'] });
+      const b = addPit(s, '备份踩坑 B', ['SQLite'], '现象：b\n根因：r\n解决：s');
+      const other = s.saveMemory({ group: '个人与职业背景', title: '背景卡', body: '背景正文', tags: ['画像'], sourceIds: ['cb'] });
+      const pack = s.exportMemoryPack();
+      const file = path.join(T, 'pitfall-restore-test.json');
+      fs.writeFileSync(file, JSON.stringify(pack));
+      const beforeOther = s.getMemory(other.id);
+      // 备份后：删一张踩坑卡、加一张新卡、改动事项结论
+      s.deleteMemory(a.id);
+      addPit(s, '备份后新增踩坑卡', ['Windows']);
+      s.db.prepare('UPDATE projects SET decisions_json = ? WHERE id = ?').run(JSON.stringify(['备份前结论', '备份后新增结论']), proj.id);
+      const out = s.restorePitfallBackup(file);
+      assert.equal(out.restored, 2);
+      const pits = s.listMemories({ group: AI_PITFALL_GROUP });
+      assert.deepEqual(pits.map((m) => m.id).sort(), [a.id, b.id].sort(), '保持原 id');
+      assert.equal(pits.find((m) => m.id === a.id).body, '现象：a\n根因：r\n解决：s');
+      assert.ok(!pits.some((m) => m.title === '备份后新增踩坑卡'), '恢复会清掉当前踩坑分组');
+      assert.deepEqual(s.getMemory(other.id), beforeOther, '其他分组卡片前后完全一致');
+      assert.deepEqual(s.getProject(proj.id).decisions, ['备份前结论', '备份后新增结论'], '已移入事项的结论不会自动撤回');
+      s.close();
     });
   }
 
