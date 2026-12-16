@@ -172,6 +172,12 @@ let query = '';
 let view = 'home';
 // 记录页：默认隐藏 trivial / agent_task；点状态条「显示」后临时把 trivial 放出来（只存本机）
 let recordsShowTrivial = (() => { try { return localStorage.getItem('mem0.showTrivial') === '1'; } catch { return false; } })();
+// T10-3：记录页多选。msRows 是当前筛选/搜索命中的全部会话 id（含折叠分组里的），msRowData 为对应行
+let msMode = false;
+const msSel = new Set();
+let msRows = [];
+let msRowData = [];
+let msAnchor = -1;
 const selected = new Set(); // 来源筛选：空集合 = 全部来源
 // 记忆页 / 事项 / AI 整理等 0.6.0 新能力由 memory.js 挂到 window.mem0Ext（单测只跑本文件时为空，全部可选）
 const ext = () => window.mem0Ext || null;
@@ -180,10 +186,16 @@ const ext = () => window.mem0Ext || null;
 const openPops = new Set();
 function closePop(p) { if (p && p.close) p.close(); }
 document.addEventListener('mousedown', (e) => { for (const p of [...openPops]) if (!p.root.contains(e.target)) closePop(p); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') for (const p of [...openPops]) { closePop(p); if (p.focusBack) p.focusBack.focus(); } });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (msModal) { closeBatchModal(); return; } // T10-3：批量删除确认框
+  for (const p of [...openPops]) { closePop(p); if (p.focusBack) p.focusBack.focus(); }
+});
 
 // ---------- 导航 ----------
 function show(v) {
+  // T10-3：离开记录页退出多选（已选一并清掉）
+  if (v !== 'records' && msMode) { msMode = false; msSel.clear(); msRows = []; msAnchor = -1; closeRowMenu(); }
   view = v;
   $$('.view').forEach((e) => e.classList.toggle('on', e.id === `view-${v}`));
   $$('.nav').forEach((e) => e.classList.toggle('on', e.dataset.view === v));
@@ -204,6 +216,13 @@ $$('.tab').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.ta
 $('#card-backup').addEventListener('click', () => { show('connect'); showTab('sources'); });
 $('#card-mcp').addEventListener('click', () => { show('connect'); showTab('mcp'); });
 $('#btn-all').addEventListener('click', () => show('records'));
+
+// T10-3：事项分组的组头复选框由 memory.js 渲染，这里只暴露纯 UI 函数
+window.mem0Ms = {
+  groupBox: (ids) => (msMode ? msGroupBox(ids) : null),
+  active: () => msMode,
+  selected: () => [...msSel],
+};
 
 // ---------- 主题 ----------
 function renderTheme() {
@@ -334,11 +353,159 @@ function applyFilter() { renderFilter(); renderList(); }
 
 // ---------- 记录 ----------
 let listSeq = 0;
-const liRow = (id, source, title, time, onclick, snip) => h('div', { class: `li ${current === id ? 'on' : ''}`, 'data-id': id, 'data-source': source, onclick },
+const liRow = (id, source, title, time, onclick, snip, more) => h('div', { class: `li ${current === id ? 'on' : ''}`, 'data-id': id, 'data-source': source, onclick },
   h('div', { class: 'r1' }, av(source, 'sm'), h('div', { class: 'tt' }, title || '(无标题)'),
     isWeb(source) ? h('span', { class: 'web-mark', title: '浏览器插件' }, icon('globe', 'globe')) : null,
-    h('div', { class: 'tm' }, shortTime(time))),
+    h('div', { class: 'tm' }, shortTime(time)), more || null),
   snip || null);
+
+// ---------- T10-3：记录页多选 / 批量删除 ----------
+let rowMenuCtl = null;
+function closeRowMenu() { if (rowMenuCtl) { rowMenuCtl.close(); rowMenuCtl = null; } }
+
+/** 行尾「⋯」菜单（多选模式下列表本身就是批量操作，不再显示） */
+function rowMenu(r, groupIds) {
+  if (!groupIds || !groupIds.length) return null;
+  const wrap = h('span', { class: 'li-more-wrap' });
+  const pop = h('div', { class: 'pop menu li-more hidden', role: 'menu', onclick: (e) => e.stopPropagation() },
+    h('button', {
+      class: 'mi', type: 'button', role: 'menuitem', title: '删除本组全部会话',
+      onclick: (e) => { e.stopPropagation(); closeRowMenu(); selectGroupAndDelete(groupIds); },
+    },
+    h('span', { class: 'ck' }), h('span', { class: 'lg-ico' }, icon('trash')),
+    h('span', { class: 'mi-main' }, h('span', { class: 'mi-label' }, '删除本组全部会话'))));
+  const ctl = {
+    root: wrap,
+    open() { pop.classList.remove('hidden'); wrap.classList.add('pop-open'); openPops.add(ctl); rowMenuCtl = ctl; },
+    close() { pop.classList.add('hidden'); wrap.classList.remove('pop-open'); openPops.delete(ctl); if (rowMenuCtl === ctl) rowMenuCtl = null; },
+    toggle() { if (pop.classList.contains('hidden')) ctl.open(); else ctl.close(); },
+  };
+  const btn = h('button', {
+    class: 'li-more-btn', type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-label': '更多操作',
+    onclick: (e) => { e.stopPropagation(); ctl.toggle(); },
+  }, '⋯');
+  wrap.append(btn, pop);
+  return wrap;
+}
+
+const groupAllSelected = (ids) => ids.length > 0 && ids.every((id) => msSel.has(id));
+function setSelection(ids) { msSel.clear(); for (const id of ids) msSel.add(id); msAnchor = -1; }
+function toggleGroupSel(ids) {
+  const all = groupAllSelected(ids);
+  for (const id of ids) { if (all) msSel.delete(id); else msSel.add(id); }
+  msAnchor = -1;
+  renderListKeepingScroll();
+}
+/** 「⋯ → 删除本组全部会话」= 勾选整组后直接弹确认框 */
+function selectGroupAndDelete(ids) {
+  msMode = true;
+  setSelection(ids);
+  renderListKeepingScroll();
+  confirmBatchDelete();
+}
+/** 多选模式：点行 = 勾选（Shift 连选），不打开详情 */
+function toggleRowSel(id, e) {
+  const idx = msRows.indexOf(id);
+  const next = !msSel.has(id);
+  if (e && e.shiftKey && msAnchor >= 0 && idx >= 0) {
+    const a = Math.min(msAnchor, idx);
+    const b = Math.max(msAnchor, idx);
+    for (let i = a; i <= b; i++) { if (next) msSel.add(msRows[i]); else msSel.delete(msRows[i]); }
+  } else if (next) msSel.add(id); else msSel.delete(id);
+  msAnchor = idx;
+  renderListKeepingScroll();
+}
+/** 多选模式下的一条会话（复选框 + 原内容，点击勾选而不是打开详情） */
+function msRow({ id, source, title, time, sub }) {
+  const on = msSel.has(id);
+  const ck = h('input', { class: 'ms-ck', type: 'checkbox', 'aria-label': '选择会话', 'data-id': id });
+  ck.checked = on;
+  ck.addEventListener('click', (e) => { e.stopPropagation(); toggleRowSel(id, e); });
+  return h('div', { class: `li ms ${on ? 'ms-on' : ''}`, 'data-id': id, 'data-source': source, onclick: (e) => toggleRowSel(id, e) },
+    h('span', { class: 'ms-box' }, ck),
+    h('div', { class: 'r1' }, av(source, 'sm'), h('div', { class: 'tt' }, title || '(无标题)'),
+      isWeb(source) ? h('span', { class: 'web-mark', title: '浏览器插件' }, icon('globe', 'globe')) : null,
+      h('div', { class: 'tm' }, shortTime(time))),
+    sub || null);
+}
+/** 分组头复选框（半选态）；事项分组（memory.js）与日期分组（app.js）共用 */
+function msGroupBox(ids) {
+  const sel = ids.filter((id) => msSel.has(id)).length;
+  const ck = h('input', { class: 'ms-ck ms-grp-ck', type: 'checkbox', 'aria-label': '全选本组', title: '全选本组' });
+  ck.checked = ids.length > 0 && sel === ids.length;
+  ck.indeterminate = sel > 0 && sel < ids.length;
+  ck.addEventListener('click', (e) => { e.stopPropagation(); toggleGroupSel(ids); });
+  return h('label', { class: 'ms-grp' }, ck, h('span', { class: 'ms-grp-txt' }, groupAllSelected(ids) ? '取消本组' : '全选本组'));
+}
+function groupHeader(label, ids) {
+  if (!msMode) return h('div', { class: 'grp' }, label);
+  return h('div', { class: 'grp grp-ms' }, msGroupBox(ids), h('span', { class: 'grp-txt' }, label));
+}
+/** 顶部多选工具条：未进入时只有「多选」；进入后显示已选数 / 全选当前列表 / 取消 / 删除所选 */
+function msToolbar() {
+  if (!msMode) {
+    return h('div', { class: 'list-ms-bar' },
+      h('button', { class: 'quiet-btn ms-enter', type: 'button', onclick: () => { msMode = true; msAnchor = -1; renderList(); } }, '多选'));
+  }
+  const n = msSel.size;
+  return h('div', { class: 'list-ms-bar on' },
+    h('span', { class: 'ms-count' }, `已选 ${nf.format(n)} 条`),
+    h('button', { class: 'quiet-btn ms-all', type: 'button', onclick: () => { setSelection(msRows); renderListKeepingScroll(); } }, '全选当前列表'),
+    h('button', { class: 'quiet-btn ms-cancel', type: 'button', onclick: () => { msMode = false; msSel.clear(); msAnchor = -1; renderList(); } }, '取消'),
+    h('button', {
+      class: 'btn pri sm ms-del', type: 'button', disabled: n === 0, onclick: () => confirmBatchDelete(),
+    }, n ? `删除所选（${n}）` : '删除所选'));
+}
+/** 多选下切换筛选/搜索保留已选：重绘列表但还原滚动位置 */
+function renderListKeepingScroll() {
+  const list = $('#list');
+  const top = list ? list.scrollTop : 0;
+  const p = renderList();
+  Promise.resolve(p).then(() => { if (list) list.scrollTop = top; });
+  return p;
+}
+let msModal = null;
+function closeBatchModal() { if (msModal) { const el = msModal; msModal = null; el.remove(); } }
+
+/** 「删除所选」确认框：写明条数与文件夹数，默认勾选「以后这些会话有新消息也不再抓取」 */
+function confirmBatchDelete() {
+  const ids = [...msSel];
+  if (!ids.length) return;
+  closeBatchModal();
+  // 文件夹 = 事项分组；「未归入事项」也算一组，与记录页按事项分组的口径一致。
+  // 搜索结果不带 project_id：查不到归属的按「未归入」计，保证文案里不会出现 0 个文件夹
+  const known = new Map(msRowData.map((r) => [r.id, r.project_id || '']));
+  const folders = new Set(ids.map((id) => (known.has(id) ? known.get(id) : ''))).size;
+  const never = h('input', { class: 'ms-never', type: 'checkbox', id: 'ms-never' });
+  never.checked = true;
+  const run = async () => {
+    const neverRecapture = !!never.checked;
+    closeBatchModal();
+    try {
+      const r = await mem0.deleteConversations(ids, { neverRecapture });
+      if (r && r.state) state = r.state;
+      msMode = false; msSel.clear(); msAnchor = -1;
+      const name = String((r && r.backupFile) || '').split(/[\\/]/).pop();
+      toast(`已删除 ${(r && r.deleted) || ids.length} 条，备份：${name || '（无）'}`);
+      renderAll();
+      if (view === 'records') renderList();
+    } catch (e) {
+      toast(`删除失败：${(e && e.message) || e}`);
+    }
+  };
+  msModal = h('div', { class: 'modal-mask', onclick: (e) => { if (e.target === msModal) closeBatchModal(); } },
+    h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '删除所选会话' },
+      h('div', { class: 'modal-hd' }, '删除所选会话'),
+      h('div', { class: 'modal-body' },
+        h('p', { class: 'modal-txt' }, `将删除 ${nf.format(ids.length)} 条会话（来自 ${nf.format(folders)} 个文件夹）`),
+        h('label', { class: 'modal-ck' }, never, h('span', {}, '以后这些会话有新消息也不再抓取')),
+        h('p', { class: 'modal-hint' }, '删除前会自动导出 JSON 备份；事项、踩坑卡与记忆不受影响。')),
+      h('div', { class: 'modal-foot' },
+        h('button', { class: 'btn', type: 'button', onclick: () => closeBatchModal() }, '取消'),
+        h('button', { class: 'btn pri ms-del-ok', type: 'button', onclick: run }, '删除'))));
+  document.body.append(msModal);
+}
+
 /**
  * 记录页顶部轻量状态条：短会话隐藏数 / 执行记录待清理数；0 不显示对应部分。
  * 只用现有字号与颜色变量，不新增配色。
@@ -384,27 +551,47 @@ async function renderList() {
   if (query) {
     const results = await mem0.search(query, { sources, limit: 50 });
     if (seq !== listSeq) return;
+    // 搜索命中就是当前列表：多选在这一屏也能用，切换搜索词保留已选
+    msRows = results.map((r) => r.conversationId);
+    msRowData = [];
+    out.push(msToolbar());
     if (!results.length) out.push(h('div', { class: 'empty' }, '没有找到相关对话'));
     else out.push(h('div', { class: 'grp' }, `找到 ${results.length} 个对话`));
     for (const r of results) {
-      out.push(liRow(r.conversationId, r.source, r.title, r.updatedAt, () => openConversation(r.conversationId, terms),
-        r.hits[0] ? h('div', { class: 'snip' }, highlight(r.hits[0].snippet, terms)) : null));
+      const snip = r.hits[0] ? h('div', { class: 'snip' }, highlight(r.hits[0].snippet, terms)) : null;
+      out.push(msMode
+        ? msRow({ id: r.conversationId, source: r.source, title: r.title, time: r.updatedAt, sub: snip })
+        : liRow(r.conversationId, r.source, r.title, r.updatedAt, () => openConversation(r.conversationId, terms), snip));
     }
   } else {
     const rows = await mem0.list({ sources, limit: 300, aiKind: recordsShowTrivial ? 'with-trivial' : 'visible' });
     const counts = mem0.conversationKindCounts ? await mem0.conversationKindCounts({ sources }) : { trivial: 0, agentTask: 0 };
     if (seq !== listSeq) return;
+    msRows = rows.map((r) => r.id);
+    msRowData = rows;
+    out.push(msToolbar());
     out.push(listStatusBar(counts));
     if (!rows.length) out.push(h('div', { class: 'empty' }, '还没有备份的对话'));
     const x = ext();
-    const rowOf = (r) => liRow(r.id, r.source, r.title, r.updated_at, () => openConversation(r.id, []), x ? x.liSub(r) : null);
+    // groupIds 为该行所属分组（日期组 / 事项组）的全部会话 id：组头全选与「⋯ 删除本组」共用
+    const rowOf = (r, groupIds) => {
+      if (msMode) return msRow({ id: r.id, source: r.source, title: r.title, time: r.updated_at, sub: x ? x.liSub(r) : null });
+      return liRow(r.id, r.source, r.title, r.updated_at, () => openConversation(r.id, []), x ? x.liSub(r) : null, rowMenu(r, groupIds));
+    };
     if (x && rows.length && x.recMode() === 'project') out.push(...x.projectGroups(rows, rowOf));
     else {
-      let g = '';
+      // 先按日期分组（组头要拿到整组 id，不能边遍历边渲染）
+      const days = [];
       for (const r of rows) {
         const d = dayLabel(r.updated_at || 0);
-        if (d !== g) { g = d; out.push(h('div', { class: 'grp' }, d)); }
-        out.push(rowOf(r));
+        if (!days.length || days[days.length - 1].label !== d) days.push({ label: d, ids: [], rows: [] });
+        const g = days[days.length - 1];
+        g.ids.push(r.id);
+        g.rows.push(r);
+      }
+      for (const g of days) {
+        out.push(groupHeader(g.label, g.ids));
+        for (const r of g.rows) out.push(rowOf(r, g.ids));
       }
     }
     if (x) x.listCount(rows.length);

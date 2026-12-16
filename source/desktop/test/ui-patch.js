@@ -402,7 +402,8 @@ function runAppRenderer() {
   doc.addEventListener = () => {};
 
   const calls = { read: [], copy: [], remove: [], reportNav: [], cancelled: [], skipAgentLogs: [], cleanupAgentTasks: [], skippedList: [], restoreSkipped: [], previewCleanup: 0,
-    pitfallStart: 0, pitfallPause: 0, pitfallResume: 0, pitfallApply: [], pitfallDiscard: [], pitfallApplyAll: [], pitfallState: 0, pitfallRestore: 0 };
+    pitfallStart: 0, pitfallPause: 0, pitfallResume: 0, pitfallApply: [], pitfallDiscard: [], pitfallApplyAll: [], pitfallState: 0, pitfallRestore: 0,
+    deleteConversations: [] };
   let stateImpl = () => new Promise(() => {}); // 默认不 resolve：模块加载时的 renderAll 不跑
   const mem0 = {
     state: () => stateImpl(), list: async () => [], search: async () => [], read: async () => null,
@@ -444,6 +445,8 @@ function runAppRenderer() {
     applyAllPitfallCleanup: async (runId) => { calls.pitfallApplyAll.push(runId); return { ok: true, applied: 0, preview: { status: 'preview', drafts: [] } }; },
     listPitfallBackups: async () => [],
     restorePitfallBackup: async () => { calls.pitfallRestore++; return { ok: false, canceled: true }; },
+    // T10-3：批量删除桩（测试按需替换；默认返回成功并带上 state）
+    deleteConversations: async (ids, opts) => { calls.deleteConversations.push({ ids: ids.slice(), opts }); return { deleted: ids.length, backupFile: 'deleted-test.json', projects: [], state: await stateImpl() }; },
     onChanged: () => {}, onNavigate: () => {}, onMcpCalls: () => {},
     // T10-2：重判后的一次性提示订阅（测试里按需触发 subs.classifyNotice）
     onClassifyNotice: (fn) => { subs.classifyNotice = fn; },
@@ -3228,6 +3231,208 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.equal(A.byClass(A.ctx.document.body, 'toast').filter((n) => A.text(n).includes('恢复失败')).length, 0, '取消恢复不报错');
   });
 
+  section('10j T10-3：记录页多选 / Shift 连选 / 分组全选 / 批量删除确认框');
+  const msRowOf = (id, source, title, updatedAt, projectId = null) => ({
+    id, source, title, updated_at: updatedAt, created_at: updatedAt - 1000, message_count: 4,
+    project_id: projectId, summary: '', decisions_json: '[]', next_step: '', workspace: null, url: null,
+    original_title: null, stripped_blocks: 0, ingest_method: 'local',
+  });
+  const msListCalls = [];
+  // 日期分组按「今天 / 昨天」判断，夹具用本机当天 10:00 与昨天 23:00，避免跨天抖动
+  const MS_T0 = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+  const MS_NOW = MS_T0 + 3600_000 * 10;
+  const MS_YESTERDAY = MS_T0 - 3600_000;
+  const msRows = () => [
+    msRowOf('m1', 'claude-code', '会话一', MS_NOW, 'p1'),
+    msRowOf('m2', 'claude-code', '会话二', MS_NOW - 60_000, 'p1'),
+    msRowOf('m3', 'dimcode', '会话三', MS_NOW - 120_000, 'p2'),
+    msRowOf('m4', 'dimcode', '会话四', MS_YESTERDAY, null),
+  ];
+  const msSetup = async () => {
+    const rows = msRows();
+    msListCalls.length = 0;
+    A.calls.deleteConversations.length = 0;
+    A.ctx.mem0.list = async (opts = {}) => {
+      msListCalls.push(opts);
+      if (opts.sources && opts.sources.length) return rows.filter((r) => opts.sources.includes(r.source));
+      return rows;
+    };
+    A.ctx.mem0.search = async () => [];
+    A.ctx.mem0.read = async (id) => { A.calls.read.push(id); return { id, messages: [] }; };
+    A.ctx.mem0.conversationKindCounts = async () => ({ trivial: 0, agentTask: 0 });
+    A.ctx.mem0.deleteConversations = async (ids, opts) => {
+      A.calls.deleteConversations.push({ ids: ids.slice(), opts });
+      return { deleted: ids.length, backupFile: 'deleted-test.json', projects: [], state: null };
+    };
+    setFullState({ projects: [projectOf({ id: 'p1', name: '事项甲' }), projectOf({ id: 'p2', name: '事项乙' })] });
+    // 上一个用例若中途失败可能停在多选态：先退出，保证每个用例从普通列表开始
+    const prevBar = msBar();
+    const prevCancel = prevBar ? A.all(prevBar).find((b) => b.tag === 'button' && A.text(b) === '取消') : null;
+    if (prevCancel) { await prevCancel.click(); await tick2(); }
+    A.ev('show("records")');
+    await tick2();
+    return rows;
+  };
+  const msBar = () => A.byClass(A.el('list'), 'list-ms-bar')[0];
+  const msBtns = (label) => A.all(msBar()).filter((b) => b.tag === 'button' && A.text(b).includes(label));
+  const msRowEls = () => A.byClass(A.el('list'), 'li').filter((n) => (n.className || '').split(/\s+/).includes('ms'));
+  const enterMs = async () => { await msBtns('多选')[0].click(); await tick2(); };
+
+  await test('多选：默认只有「多选」按钮；进入后行前出现复选框，点行只勾选不打开详情，Shift 连选，取消退出', async () => {
+    await msSetup();
+    assert.ok(msBar(), '顶部应有多选工具条');
+    assert.equal(A.text(msBar()).trim(), '多选');
+    assert.equal(msRowEls().length, 0, '默认不是多选态');
+    await enterMs();
+    const txt = A.text(msBar());
+    for (const s of ['已选 0 条', '全选当前列表', '取消', '删除所选']) assert.ok(txt.includes(s), s);
+    assert.equal(msRowEls().length, 4, '每条前出现复选框');
+    assert.equal(A.byClass(A.el('list'), 'ms-box').length, 4, '4 个行内复选框');
+    const readsBefore = A.calls.read.length;
+    await msRowEls()[0].click();
+    await tick2();
+    assert.equal(A.calls.read.length, readsBefore, '点击条目只勾选，不打开详情');
+    assert.ok(A.text(msBar()).includes('已选 1 条'), A.text(msBar()));
+    assert.ok((msRowEls()[0].className || '').includes('ms-on'), '已勾选高亮');
+    const rowsNow = msRowEls();
+    await rowsNow[2].dispatch('click', { shiftKey: true, target: rowsNow[2], stopPropagation() {} });
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 3 条'), `Shift 连选 3 条：${A.text(msBar())}`);
+    await msBtns('取消')[0].click();
+    await tick2();
+    assert.equal(A.text(msBar()).trim(), '多选', '取消后退出多选');
+    assert.equal(msRowEls().length, 0);
+    assertNoBadText('多选模式');
+  });
+
+
+  await test('分组全选：日期组头复选框半选态；「全选当前列表」= 列表全部；切换来源筛选保留已选', async () => {
+    await msSetup();
+    await enterMs();
+    let heads = A.byClass(A.el('list'), 'grp-ms');
+    assert.equal(heads.length, 2, '两个日期分组');
+    assert.equal(A.byClass(heads[0], 'ms-grp-ck').length, 1, '组头有全选复选框');
+    assert.ok(A.text(heads[0]).includes('全选本组'));
+    await msRowEls()[0].click();
+    await tick2();
+    heads = A.byClass(A.el('list'), 'grp-ms');
+    const ck1 = A.byClass(heads[0], 'ms-grp-ck')[0];
+    assert.equal(ck1.checked, false);
+    assert.equal(ck1.indeterminate, true, '本组只选了一部分 → 半选态');
+    await ck1.click();
+    await tick2();
+    const ck1b = A.byClass(A.byClass(A.el('list'), 'grp-ms')[0], 'ms-grp-ck')[0];
+    assert.equal(ck1b.checked, true, '点组头全选本组');
+    assert.equal(ck1b.indeterminate, false);
+    assert.ok(A.text(msBar()).includes('已选 3 条'), A.text(msBar()));
+    const ck2 = A.byClass(A.byClass(A.el('list'), 'grp-ms')[1], 'ms-grp-ck')[0];
+    assert.equal(ck2.checked, false, '别的分组不受影响');
+    assert.equal(A.text(A.byClass(A.el('list'), 'grp-ms')[0]).includes('取消本组'), true);
+    await msBtns('全选当前列表')[0].click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 4 条'), A.text(msBar()));
+    // 来源筛选：DimCode 下重新全选 = 当前筛选结果（含未展开分组里的行）
+    msListCalls.length = 0;
+    A.ev('state.stats.bySource = { "claude-code": 2, dimcode: 2 }');
+    A.ev('renderFilter()');
+    const dm = A.byClass(A.el('filter-menu'), 'mi').find((b) => A.text(b).includes('dimcode'));
+    assert.ok(dm, '筛选菜单应有 dimcode');
+    await dm.click();
+    await tick2();
+    assert.equal(msListCalls[msListCalls.length - 1].sources.join(','), 'dimcode', '按来源筛选');
+    assert.equal(msRowEls().length, 2, '筛选后只剩 2 条');
+    assert.ok(A.text(msBar()).includes('已选 4 条'), '切换筛选保留已选');
+    await msBtns('全选当前列表')[0].click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 2 条'), `筛选下全选 = 筛选结果全部：${A.text(msBar())}`);
+    // 还原筛选，避免影响后续用例
+    const allSrc = A.byClass(A.el('filter-menu'), 'mi').find((b) => A.text(b).includes('全部来源'));
+    await allSrc.click();
+    await tick2();
+  });
+
+
+  await test('删除所选：确认框写清条数与文件夹数、默认勾选「不再抓取」；删除后退出多选并刷新列表与 toast', async () => {
+    await msSetup();
+    await enterMs();
+    await msRowEls()[0].click();
+    await tick2();
+    await msRowEls()[2].click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 2 条'), A.text(msBar()));
+    await msBtns('删除所选')[0].click();
+    await tick2();
+    let mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
+    assert.ok(mask, '弹出确认框');
+    const txt = A.text(mask);
+    assert.ok(txt.includes('将删除 2 条会话（来自 2 个文件夹）'), txt);
+    assert.ok(txt.includes('以后这些会话有新消息也不再抓取'), txt);
+    assert.ok(txt.includes('删除前会自动导出 JSON 备份'), txt);
+    const never = A.byClass(mask, 'ms-never')[0];
+    assert.ok(never, '有「不再抓取」选项');
+    assert.equal(never.checked, true, '默认勾选');
+    // 取消勾选 → 走 deleted 墓碑
+    never.checked = false;
+    const listBefore = msListCalls.length;
+    const ok = A.all(mask).find((b) => b.tag === 'button' && A.text(b) === '删除');
+    await ok.click();
+    await tick2();
+    await tick2();
+    assert.equal(A.calls.deleteConversations.length, 1);
+    assert.equal(A.calls.deleteConversations[0].opts.neverRecapture, false);
+    assert.equal(A.calls.deleteConversations[0].ids.slice().sort().join(','), 'm1,m3');
+    await waitFor(() => A.byClass(A.ctx.document.body, 'toast').some((n) => A.text(n).includes('已删除 2 条，备份：deleted-test.json')));
+    assert.equal(A.byClass(A.ctx.document.body, 'modal-mask').length, 0, '确认后关闭确认框');
+    assert.equal(A.text(msBar()).trim(), '多选', '删除后退出多选');
+    assert.ok(msListCalls.length > listBefore, '删除后刷新列表');
+    // 保留默认勾选 → 走 skipped(manual_delete)
+    A.calls.deleteConversations.length = 0;
+    await enterMs();
+    await msRowEls()[1].click();
+    await tick2();
+    await msBtns('删除所选')[0].click();
+    await tick2();
+    mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
+    assert.ok(A.text(mask).includes('将删除 1 条会话（来自 1 个文件夹）'), A.text(mask));
+    await A.all(mask).find((b) => b.tag === 'button' && A.text(b) === '删除').click();
+    await tick2();
+    await tick2();
+    assert.equal(A.calls.deleteConversations[0].opts.neverRecapture, true, '勾选时写入 skipped');
+    assertNoBadText('批量删除确认框');
+  });
+
+  await test('「⋯」菜单：删除本组全部会话 = 勾选整组后直接弹确认框', async () => {
+    await msSetup();
+    const more = A.byClass(A.el('list'), 'li-more-btn')[0];
+    assert.ok(more, '每条会话应有 ⋯ 按钮');
+    await more.click();
+    const menu = A.byClass(A.el('list'), 'li-more')[0];
+    assert.ok(menu && !(menu.className || '').includes('hidden'), '点 ⋯ 打开菜单');
+    const item = A.all(menu).find((b) => b.tag === 'button' && A.text(b).includes('删除本组全部会话'));
+    assert.ok(item, '菜单项「删除本组全部会话」');
+    await item.click();
+    await tick2();
+    const mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
+    assert.ok(mask, '直接弹出确认框');
+    assert.ok(A.text(mask).includes('将删除 3 条会话（来自 2 个文件夹）'), A.text(mask));
+    assert.ok(A.text(msBar()).includes('已选 3 条'), '等于勾选整组');
+  });
+
+  await test('离开记录页退出多选；再回来是普通列表（已选清空）', async () => {
+    await msSetup();
+    await enterMs();
+    await msRowEls()[0].click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 1 条'));
+    A.ev('show("settings")');
+    await tick2();
+    A.ev('show("records")');
+    await tick2();
+    assert.equal(A.text(msBar()).trim(), '多选', '离开记录页后再回来已退出多选');
+    assert.equal(msRowEls().length, 0);
+    assert.equal(A.byClass(A.el('list'), 'ms-box').length, 0);
+  });
+
   section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');
@@ -3239,6 +3444,7 @@ const W = PANEL_WIDTH + INSET * 2;
     ['saveAiConfig', 'saveAiConfig'], ['testAiConfig', 'testAiConfig'], ['fetchAiModels', 'fetchAiModels'], ['resolveAiModelEfforts', 'resolveAiModelEfforts'], ['organizeOld', 'organizeOld'],
     ['setSkipAgentLogs', 'setSkipAgentLogs'], ['conversationKindCounts', 'conversationKindCounts'], ['previewAgentTaskCleanup', 'previewAgentTaskCleanup'],
     ['cleanupAgentTasks', 'cleanupAgentTasks'], ['listSkippedConversations', 'listSkippedConversations'], ['restoreSkippedConversation', 'restoreSkippedConversation'],
+    ['deleteConversations', 'deleteConversations'],
     ['exportMemoryPack', 'exportMemoryPack'], ['importMemoryPack', 'importMemoryPack'],
     ['startPitfallCleanup', 'startPitfallCleanup'], ['pausePitfallCleanup', 'pausePitfallCleanup'],
     ['resumePitfallCleanup', 'resumePitfallCleanup'], ['pitfallCleanupState', 'pitfallCleanupState'],
@@ -3257,6 +3463,14 @@ const W = PANEL_WIDTH + INSET * 2;
       assert.ok(indexSrc.includes(`ipcMain.handle('${channel}', guard(`), `通道 ${channel} 未经过 guard`);
     }
   });
+  await test('deleteConversations：guard 包裹、透传 { neverRecapture }、preload 暴露（T10-3）', () => {
+    const line = indexSrc.split('\n').find((l) => l.includes("ipcMain.handle('deleteConversations'"));
+    assert.ok(line, 'index.js 缺 deleteConversations 通道');
+    assert.match(line, /guard\(/);
+    assert.match(indexSrc, /store\.deleteConversations\(ids, \{ neverRecapture: !!o\.neverRecapture \}\)/);
+    assert.match(preloadSrc, /deleteConversations:\s*\(ids, opts\)\s*=>\s*ipcRenderer\.invoke\('deleteConversations', ids, opts\)/);
+  });
+
   await test('fetchAiModels 只读：guard 包裹、调用 aiOrganizer.fetchAiModels，且不调用 saveConfig', () => {
     const line = indexSrc.split('\n').find((l) => l.includes("ipcMain.handle('fetchAiModels'"));
     assert.ok(line, 'index.js 缺 fetchAiModels 通道');

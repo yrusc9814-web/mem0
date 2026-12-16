@@ -128,11 +128,16 @@
     return order.map((k) => {
       const p = k ? projectById(k) : null;
       const collapsed = ui.collapsedGroups.has(k);
+      const ids = by.get(k).map((r) => r.id);
       const hd = h('button', { class: `pgrp-hd ${k ? '' : 'unassigned'} ${collapsed ? 'collapsed' : ''}`, type: 'button',
         onclick: () => { if (ui.collapsedGroups.has(k)) ui.collapsedGroups.delete(k); else ui.collapsedGroups.add(k); renderList(); } },
       icon(k ? 'folder' : 'inbox', 'f-ico'), h('span', { class: 'pgrp-name' }, p ? p.name : '未归入事项'),
       h('span', { class: 'pgrp-cnt' }, String(by.get(k).length)), icon('down', 'pgrp-chev'));
-      return h('div', { class: 'pgrp-wrap' }, hd, collapsed ? null : h('div', { class: 'pgrp-items' }, ...by.get(k).map(rowOf)));
+      // T10-3：多选模式下组头加「全选本组」复选框（半选态由 app.js 计算）；折叠组也整组可选
+      const box = window.mem0Ms && window.mem0Ms.groupBox ? window.mem0Ms.groupBox(ids) : null;
+      return h('div', { class: 'pgrp-wrap' },
+        h('div', { class: 'pgrp-hdrow' }, box, hd),
+        collapsed ? null : h('div', { class: 'pgrp-items' }, ...by.get(k).map((r) => rowOf(r, ids))));
     });
   }
   function listCount(n) { const el = $('#rec-count-hint'); if (el) el.textContent = n ? `${nf.format(n)} 个` : ''; }
@@ -1321,7 +1326,7 @@
   }
 
   // ---------- 设置页：不抓取 AI 执行记录 / 清理执行记录 / 已跳过列表 ----------
-  const skipReasonLabel = (reason) => (reason === 'manual_clean' ? '已清理' : '自动跳过');
+  const skipReasonLabel = (reason) => (reason === 'manual_clean' ? '已清理' : reason === 'manual_delete' ? '已删除' : '自动跳过');
 
   async function loadSkippedConversations(offset = 0) {
     if (!state || !mem0.listSkippedConversations || ui.skippedLoading) return;
@@ -1417,14 +1422,14 @@
         h('div', { class: 'nm cleanup-row-title', title: x.title || '(无标题)' }, x.title || '(无标题)'),
         h('div', { class: 'ds cleanup-ellipsis', title: x.firstLine || '' }, x.firstLine || '（无首句）')),
       h('div', { class: 'end skipped-end' },
-        h('span', { class: `badge ${x.reason === 'manual_clean' ? 'warn' : ''}` }, skipReasonLabel(x.reason)),
+        h('span', { class: `badge ${x.reason === 'manual_clean' || x.reason === 'manual_delete' ? 'warn' : ''}` }, skipReasonLabel(x.reason)),
         h('span', { class: 'sub' }, fullTime(x.skippedAt)),
         btn('btn sm', '恢复抓取', () => restoreSkipped(x), 'refresh'))));
     return h('div', { class: 'group', id: 'skipped-records' },
       h('div', { class: 'grow' },
         h('div', { class: 'grow-main' },
           h('div', { class: 'nm' }, '已跳过的执行记录'),
-          h('div', { class: 'ds' }, '采集时自动跳过或你确认清理的执行记录；恢复后按普通会话重新抓取。'))),
+          h('div', { class: 'ds' }, '采集时自动跳过、你确认清理或批量删除的执行记录；恢复后按普通会话重新抓取。'))),
       ...rows,
       items.length ? null : h('div', { class: 'grow' }, h('div', { class: 'grow-main' }, h('div', { class: 'ds' }, ui.skippedLoaded ? '没有已跳过的执行记录' : '正在读取…'))),
       canMore ? h('div', { class: 'grow' }, h('div', { class: 'grow-main' }), h('div', { class: 'end' }, btn('btn sm', '加载更多', () => loadSkippedConversations(items.length), 'down'))) : null);

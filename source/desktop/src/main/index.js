@@ -536,6 +536,20 @@ function registerIpc() {
     }
   }));
 
+  // T10-3：记录页批量删除（确认框在渲染层；主进程负责备份 + 单事务删除 + 两种墓碑）
+  ipcMain.handle('deleteConversations', guard(async (ids, opts) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    // 先暂停整理队列并等当前一条结束；finally 里恢复，任何失败都不让队列停住
+    if (aiOrganizer) await aiOrganizer.pause();
+    try {
+      const result = store.deleteConversations(ids, { neverRecapture: !!o.neverRecapture });
+      const state = fullState();
+      push('changed', state);
+      return { ...result, state };
+    } finally {
+      if (aiOrganizer) aiOrganizer.resume();
+    }
+  }));
   ipcMain.handle('delete', guard(async (id) => {
     const { response } = await showBox({ type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1, message: '从 mem0 删除这个会话？', detail: '只删除本地备份，不影响原平台。若原会话之后有新消息，会被重新备份。' });
     if (response !== 0) return false;

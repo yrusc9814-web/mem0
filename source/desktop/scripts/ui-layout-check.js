@@ -886,6 +886,30 @@ async function runMain(page, ctx) {
   await record('records-status-bar', async () => {
     await page.waitForSelector('.list-status-bar');
   });
+  // T10-3：记录页多选模式（行前复选框 / 组头全选 / 顶部工具条 / 批量删除确认框）
+  await record('records-multiselect', async () => {
+    await page.locator('.list-ms-bar .ms-enter').click();
+    await page.waitForSelector('#list .li.ms');
+    await page.locator('#list .li.ms').first().click();
+    await page.waitForSelector('#list .li.ms-on');
+    await page.waitForSelector('#list .grp-ms .ms-grp-ck');
+    await page.waitForTimeout(80);
+  });
+  await record('records-multiselect-group', async () => {
+    await page.locator('#list .grp-ms .ms-grp-ck').first().click();
+    await page.waitForTimeout(120);
+  });
+  await record('records-multiselect-confirm', async () => {
+    await page.locator('.list-ms-bar .ms-del').click();
+    await page.waitForSelector('.modal-mask .modal');
+  });
+  await record('records-multiselect-cancel', async () => {
+    await page.locator('.modal-mask .modal-foot .btn').first().click();
+    await page.waitForSelector('.modal-mask', { state: 'detached' });
+    await page.locator('.list-ms-bar .ms-cancel').click();
+    await page.waitForSelector('#list .li.ms', { state: 'detached' });
+  });
+
   await record('record-project-menu', async () => {
     await page.locator('#scroller .meta-chip').first().click();
     await page.waitForSelector('.chip-pop', { state: 'visible' });

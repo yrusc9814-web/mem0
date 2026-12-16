@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('mem0', {
   deleteMemory: call('deleteMemory'),
   batchImportMemories: call('batchImportMemories'),
   splitImportText: call('splitImportText'),
+  /** T10-3：记录页批量删除（{ neverRecapture } 勾选时写入 skipped_conversations，以后不再抓取） */
+  deleteConversations: (ids, opts) => ipcRenderer.invoke('deleteConversations', ids, opts),
   /** 设置页：后台轻量 AI 自动整理配置与旧对话批处理 */
   saveAiConfig: call('saveAiConfig'),
   testAiConfig: call('testAiConfig'),

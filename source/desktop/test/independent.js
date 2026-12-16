@@ -6775,6 +6775,132 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
+  // 2s. T10-3 记录页批量删除：备份 / 单事务 / 两种墓碑 / 事项会话数
+  // =====================================================================
+  {
+    const chatMsgs = (tag) => [
+      { role: 'user', content: `我们讨论一下 ${tag} 的排期、依赖关系、风险和验收标准，然后再安排人力。` },
+      { role: 'assistant', content: `好的，先拆解 ${tag} 的里程碑再排人力。` },
+    ];
+    const mk = (s, ext, tag, extra = {}) => s.upsertConversation({
+      source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs(tag),
+    }).id;
+    const hasConv = (s, id) => !!s.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id);
+    const tomb = (s, id) => s.db.prepare('SELECT * FROM deleted_conversations WHERE id = ?').get(id) || null;
+    const skipRow = (s, id) => s.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(id) || null;
+    const backups = () => fs.readdirSync(path.join(dataDir(), 'backups'));
+
+    await t('2s 批量删除', '不勾「不再抓取」：单事务删除 + deleted 备份可回读 + deleted_conversations 墓碑；隶属事项保留且会话数刷新', () => {
+      const s = freshStore();
+      const p1 = s.saveProject({ name: '事项甲' });
+      const p2 = s.saveProject({ name: '事项乙' });
+      s.saveMemory({ group: '踩坑与经验库', title: '一条经验', body: '正文' });
+      const before = fs.readdirSync(path.join(dataDir(), 'backups')).length;
+      const a = mk(s, 'bd-a', '事项甲首页', { workspace: '/w/a' });
+      const b = mk(s, 'bd-b', '事项甲详情', { workspace: '/w/a' });
+      const c = mk(s, 'bd-c', '事项乙列表', { workspace: '/w/b' });
+      s.updateConversationMeta(a, { projectId: p1.id });
+      s.updateConversationMeta(b, { projectId: p1.id });
+      s.updateConversationMeta(c, { projectId: p2.id });
+      assert.equal(s.listConversations({ projectId: p1.id }).length, 2);
+      const r = s.deleteConversations([a, b], { neverRecapture: false });
+      assert.equal(r.deleted, 2);
+      assert.match(r.backupFile, /^deleted-[\w:.-]+\.json$/i);
+      assert.deepEqual(r.projects, [p1.id], '返回受影响的事项 id，供界面刷新');
+      for (const id of [a, b]) {
+        assert.equal(hasConv(s, id), false, '会话已删除');
+        assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n, 0, '消息已删除');
+        assert.ok(tomb(s, id), '写入 deleted_conversations 墓碑');
+        assert.equal(skipRow(s, id), null, '未勾选时不写 skipped');
+      }
+      assert.ok(hasConv(s, c), '未选中的会话不受影响');
+      assert.equal(s.listConversations({ projectId: p1.id }).length, 0, '事项会话数刷新');
+      assert.equal(s.listConversations({ projectId: p2.id }).length, 1);
+      const projects = s.listProjects();
+      assert.deepEqual(projects.map((x) => x.id).sort(), [p1.id, p2.id].sort(), '事项本身不动');
+      assert.equal(s.listMemories({ group: '踩坑与经验库' }).length, 1, '记忆卡不动');
+      assert.equal(s.search('事项甲的排期').length, 0, '全文索引随删除清理');
+      // 备份可回读：会话条数与消息正文与删除前一致
+      const file = path.join(dataDir(), 'backups', r.backupFile);
+      const pack = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(pack.version, 'mem0-deleted-conversations-backup-v1');
+      assert.equal(pack.conversations.length, 2);
+      const aPack = pack.conversations.find((x) => x.id === a);
+      assert.equal(aPack.messages.length, 2);
+      assert.match(aPack.messages[0].content, /事项甲首页/);
+      assert.equal(fs.readdirSync(path.join(dataDir(), 'backups')).length, before + 1, '只新增一个备份文件');
+      s.close();
+    });
+
+    await t('2s 批量删除', '勾「以后不再抓取」：写 skipped(manual_delete)，不写墓碑；有新消息也不再入库；可恢复抓取', () => {
+      const s = freshStore();
+      const a = mk(s, 'bd-never', '不再抓取的会话');
+      const r = s.deleteConversations([a], { neverRecapture: true });
+      assert.equal(r.deleted, 1);
+      const row = skipRow(s, a);
+      assert.ok(row, '写入 skipped_conversations');
+      assert.equal(row.reason, 'manual_delete');
+      assert.equal(row.backup_file, r.backupFile);
+      assert.equal(tomb(s, a), null, '勾选时不写 deleted 墓碑');
+      assert.deepEqual(s.listSkippedConversations().map((x) => x.reason), ['manual_delete'], '已跳过列表包含批量删除');
+      assert.equal(s.countSkippedConversations(), 1);
+      // 有新消息（消息数变多）也仍然跳过
+      const again = s.upsertConversation({
+        source: 'claude-code', externalId: 'bd-never', ingestMethod: 'local',
+        messages: [...chatMsgs('不再抓取'), { role: 'user', content: '又来一条新消息，应该仍然不入库。' }],
+      });
+      assert.equal(again.skipped, 'manual_delete');
+      assert.ok(!hasConv(s, again.id), '不再抓取的会话不会被重新入库');
+      // 设置页「恢复抓取」：从 deleted 备份直接写回
+      const restored = s.restoreSkipped(a);
+      assert.equal(restored.restored, 'backup');
+      assert.ok(hasConv(s, a), '恢复后会话写回');
+      assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(a).n, 2);
+      assert.equal(skipRow(s, a).reason, 'restored');
+      assert.equal(s.listConversations({}).length, 1, '恢复后按普通会话出现');
+      s.close();
+    });
+
+    await t('2s 批量删除', '中途失败整体回滚：会话、消息、墓碑、skipped 全部保持原样，备份已落盘但没删数据', () => {
+      const s = freshStore();
+      const beforeSet = new Set(backups());
+      const a = mk(s, 'bd-rb-a', '回滚会话甲');
+      const b = mk(s, 'bd-rb-b', '回滚会话乙');
+      s.db.exec(`CREATE TRIGGER t10_bd_boom BEFORE DELETE ON conversations
+        WHEN old.external_id = 'bd-rb-b' BEGIN SELECT RAISE(ABORT, 't10-injected'); END;`);
+      assert.throws(() => s.deleteConversations([a, b], { neverRecapture: true }), /t10-injected/);
+      s.db.exec('DROP TRIGGER t10_bd_boom');
+      for (const id of [a, b]) {
+        assert.ok(hasConv(s, id), '整批回滚：会话还在');
+        assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n, 2, '消息还在');
+        assert.equal(skipRow(s, id), null, 'skipped 未写入');
+        assert.equal(tomb(s, id), null, '墓碑未写入');
+      }
+      const bd = backups().filter((x) => x.startsWith('deleted-') && !beforeSet.has(x));
+      assert.equal(bd.length, 1, '回滚前已导出备份（失败不会删数据）');
+      const pack = JSON.parse(fs.readFileSync(path.join(dataDir(), 'backups', bd[0]), 'utf8'));
+      assert.equal(pack.conversations.length, 2);
+      // 修复后重试成功
+      const r = s.deleteConversations([a, b], { neverRecapture: false });
+      assert.equal(r.deleted, 2);
+      s.close();
+    });
+
+    await t('2s 批量删除', '空输入 / 不存在的 id：不写备份、不报错；单条删除行为保持 deleted 墓碑', () => {
+      const s = freshStore();
+      const before = backups().length;
+      assert.deepEqual(s.deleteConversations([], { neverRecapture: true }), { deleted: 0, backupFile: '', projects: [] });
+      assert.deepEqual(s.deleteConversations(['ghost-id'], {}), { deleted: 0, backupFile: '', projects: [] });
+      assert.equal(backups().length, before, '没有可删会话时不产生备份');
+      const a = mk(s, 'bd-single', '单条删除');
+      s.deleteConversation(a);
+      assert.ok(tomb(s, a), '单条删除仍是 deleted 墓碑');
+      assert.equal(skipRow(s, a), null);
+      s.close();
+    });
+  }
+
+  // =====================================================================
   // 4. 浏览器插件桥
   // =====================================================================
   {

@@ -67,7 +67,7 @@ class Store {
 
   /**
    * T9a：被采集拦截 / 用户清理的执行记录表（幂等创建，不推进 SCHEMA_VERSION）。
-   * id 与 deleted_conversations 用同一套会话键；reason 取值 auto_ingest / manual_clean / restored。
+   * id 与 deleted_conversations 用同一套会话键；reason 取值 auto_ingest / manual_clean / manual_delete / restored。
    */
   ensureSkippedTables() {
     this.db.exec(`
@@ -422,6 +422,9 @@ class Store {
             newKind = cls === 'agent_task' ? 'chat' : cls;
           } else if (prior.reason === 'manual_clean') {
             return { id, changed: false, added: 0, skipped: 'agent_task' };
+          } else if (prior.reason === 'manual_delete') {
+            // T10-3：批量删除时勾了「以后这些会话有新消息也不再抓取」：无论消息数都跳过
+            return { id, changed: false, added: 0, skipped: 'manual_delete' };
           } else if (prior.reason === 'auto_ingest') {
             const userTurns = countUserTurns(messages);
             if (userTurns <= Number(prior.user_turns) || classifyConversation(messages, this.classifyOptions(conv)).kind === 'agent_task') {
@@ -662,13 +665,13 @@ class Store {
     const off = Math.max(0, Math.trunc(Number(offset) || 0));
     return this.db.prepare(`SELECT id, source, source_locator, title, first_line, user_turns, msg_count,
       reason, project_id, backup_file, skipped_at FROM skipped_conversations
-      WHERE reason IN ('auto_ingest', 'manual_clean')
+      WHERE reason IN ('auto_ingest', 'manual_clean', 'manual_delete')
       ORDER BY skipped_at DESC, id ASC LIMIT ? OFFSET ?`).all(n, off).map(skippedRow);
   }
 
   countSkippedConversations() {
     const row = this.db.prepare(`SELECT COUNT(*) AS n FROM skipped_conversations
-      WHERE reason IN ('auto_ingest', 'manual_clean')`).get();
+      WHERE reason IN ('auto_ingest', 'manual_clean', 'manual_delete')`).get();
     return Number(row && row.n) || 0;
   }
 
@@ -828,36 +831,34 @@ class Store {
     return { ran: true, version, scanned, markedAgent, markedTrivial, agentTask, notice };
   }
 
-  /**
-   * 用户确认清理执行记录（T9a-5）：
-   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/agent-tasks-<时间戳>.json 并回读校验条数；
-   * 2. 单事务删 messages / conversations（FTS 由触发器同步），写 skipped(reason='manual_clean')；
-   * 3. 任何一步失败整体回滚，不删任何事项、踩坑卡或记忆。
-   * 队列的 pause/resume 由 index.js 编排，本方法只负责数据与备份。
-   */
-  async cleanupAgentTasks(ids) {
+  /** 取出所选会话（含全部消息），供 T9a-5 清理与 T10-3 批量删除共用；skipLocked 时跳过任一锁定会话 */
+  _collectConversationPicks(ids, { skipLocked = false } = {}) {
     const wanted = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x == null ? '' : x)).filter(Boolean))];
-    if (!wanted.length) return { deleted: 0, backupFile: '' };
     const picks = [];
     for (const id of wanted) {
       const conv = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
       if (!conv) continue;
-      // 预览已排除锁定会话；这里再防一层，避免直接传 id 绕过界面锁
-      if (Number(conv.title_locked) === 1 || Number(conv.project_locked) === 1 || Number(conv.summary_locked) === 1) continue;
+      if (skipLocked && (Number(conv.title_locked) === 1 || Number(conv.project_locked) === 1 || Number(conv.summary_locked) === 1)) continue;
       const messages = this.db.prepare(`SELECT seq, role, content, created_at FROM messages
         WHERE conversation_id = ? ORDER BY seq`).all(id)
         .map((m) => ({ seq: m.seq, role: m.role, content: m.content, createdAt: m.created_at }));
       picks.push({ ...conv, messages });
     }
-    if (!picks.length) return { deleted: 0, backupFile: '' };
+    return picks;
+  }
 
+  /**
+   * 导出所选会话完整 JSON 到 <数据目录>/backups/<prefix>-<时间戳>.json 并回读校验条数。
+   * 校验不一致直接抛错，调用方必须停下、不得继续删除（T9a-5 清理 / T10-3 批量删除共用）。
+   */
+  _exportConversationsBackup(picks, { prefix, version, action = '清理' } = {}) {
     const dir = path.join(dataDir(), 'backups');
     fs.mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFile = `agent-tasks-${stamp}.json`;
+    const backupFile = `${prefix}-${stamp}.json`;
     const fullPath = path.join(dir, backupFile);
     const payload = {
-      version: 'mem0-agent-tasks-backup-v1',
+      version,
       exportedAt: new Date().toISOString(),
       conversations: picks,
     };
@@ -870,8 +871,25 @@ class Store {
       ? check.conversations.reduce((n, c) => n + (Array.isArray(c.messages) ? c.messages.length : 0), 0)
       : -1;
     if (checkConvs !== picks.length || checkMsgs !== expectedMsgs) {
-      throw new Error('备份校验失败：会话或消息条数不一致，已中止清理');
+      throw new Error(`备份校验失败：会话或消息条数不一致，已中止${action}`);
     }
+    return backupFile;
+  }
+
+  /**
+   * 用户确认清理执行记录（T9a-5）：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/agent-tasks-<时间戳>.json 并回读校验条数；
+   * 2. 单事务删 messages / conversations（FTS 由触发器同步），写 skipped(reason='manual_clean')；
+   * 3. 任何一步失败整体回滚，不删任何事项、踩坑卡或记忆。
+   * 队列的 pause/resume 由 index.js 编排，本方法只负责数据与备份。
+   */
+  async cleanupAgentTasks(ids) {
+    // 预览已排除锁定会话；这里再防一层，避免直接传 id 绕过界面锁
+    const picks = this._collectConversationPicks(ids, { skipLocked: true });
+    if (!picks.length) return { deleted: 0, backupFile: '' };
+    const backupFile = this._exportConversationsBackup(picks, {
+      prefix: 'agent-tasks', version: 'mem0-agent-tasks-backup-v1', action: '清理',
+    });
 
     const now = Date.now();
     const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
@@ -900,7 +918,7 @@ class Store {
 
   /**
    * 恢复抓取（T9a-6）：skipped 行不删，reason 改为 'restored'，同时清墓碑。
-   * - manual_clean 且备份文件还能找到该会话：从备份直接写回 conversations / messages，不删 file_cursors；
+   * - manual_clean / manual_delete 且备份文件还能找到该会话：从备份直接写回 conversations / messages，不删 file_cursors；
    * - 网页来源：只改状态，前端提示在网页上重新打开这段对话；
    * - 本机来源：删除 source_locator 对应的 file_cursors 行，由 index.js 随后触发一次扫描。
    */
@@ -913,7 +931,7 @@ class Store {
       if (row.reason === 'restored') return { restored: 'none' };
       this.db.prepare("UPDATE skipped_conversations SET reason = 'restored', skipped_at = ? WHERE id = ?").run(Date.now(), sid);
       this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?').run(sid);
-      if (row.reason === 'manual_clean' && row.backup_file) {
+      if ((row.reason === 'manual_clean' || row.reason === 'manual_delete') && row.backup_file) {
         if (this._restoreConversationFromBackup(row)) {
           return { restored: 'backup', source: row.source || '' };
         }
@@ -1288,6 +1306,51 @@ class Store {
       this.db.prepare('INSERT OR REPLACE INTO deleted_conversations (id, msg_count, deleted_at) VALUES (?, ?, ?)').run(id, row.n, Date.now());
       this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     });
+  }
+
+  /**
+   * T10-3：记录页批量删除（单事务）。与单条删除的区别只在墓碑类型与备份：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/deleted-<时间戳>.json 并回读校验，失败不删；
+   * 2. neverRecapture=true → 写 skipped_conversations(reason='manual_delete')，以后有新消息也不再抓取，
+   *    设置页「已跳过的执行记录」里可恢复抓取（有备份时直接从备份写回）；
+   * 3. neverRecapture=false → 沿用 deleted_conversations 墓碑，有新消息会回来（与单条删除一致）；
+   * 4. 只删 conversations / messages，不动事项、踩坑卡与记忆。
+   * 返回 { deleted, backupFile, projects }（projects 为受影响的事项 id，供界面刷新会话数）。
+   */
+  deleteConversations(ids, { neverRecapture = false } = {}) {
+    const picks = this._collectConversationPicks(ids);
+    if (!picks.length) return { deleted: 0, backupFile: '', projects: [] };
+    const backupFile = this._exportConversationsBackup(picks, {
+      prefix: 'deleted', version: 'mem0-deleted-conversations-backup-v1', action: '删除',
+    });
+    const now = Date.now();
+    const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
+      user_turns, msg_count, reason, project_id, backup_file, skipped_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'manual_delete', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source = excluded.source, source_locator = excluded.source_locator,
+        title = excluded.title, first_line = excluded.first_line, user_turns = excluded.user_turns,
+        msg_count = excluded.msg_count, reason = 'manual_delete', project_id = excluded.project_id,
+        backup_file = excluded.backup_file, skipped_at = excluded.skipped_at`);
+    const priorLocator = this.db.prepare('SELECT source_locator FROM skipped_conversations WHERE id = ?');
+    const insTomb = this.db.prepare('INSERT OR REPLACE INTO deleted_conversations (id, msg_count, deleted_at) VALUES (?, ?, ?)');
+    const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
+    const delConv = this.db.prepare('DELETE FROM conversations WHERE id = ?');
+    this.tx(() => {
+      for (const c of picks) {
+        const prior = priorLocator.get(c.id);
+        const locator = c.url || (prior && prior.source_locator) || null;
+        delMsgs.run(c.id);
+        delConv.run(c.id);
+        if (neverRecapture) {
+          insSkip.run(c.id, c.source, locator, c.title || '',
+            firstUserText(c.messages).slice(0, 120), countUserTurns(c.messages), c.messages.length,
+            c.project_id == null ? null : c.project_id, backupFile, now);
+        } else {
+          insTomb.run(c.id, c.messages.length, now);
+        }
+      }
+    });
+    return { deleted: picks.length, backupFile, projects: [...new Set(picks.map((c) => c.project_id).filter(Boolean))] };
   }
 
   // ---------- MCP：今日互通计数 ----------
