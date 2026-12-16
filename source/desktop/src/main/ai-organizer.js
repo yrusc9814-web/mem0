@@ -2634,7 +2634,12 @@ class AiOrganizer {
     if (!this._aiUsable()) {
       return { ok: false, status: 'unconfigured', error: '请先在设置页启用 AI 自动整理', cardCount: cards.length, drafts: [] };
     }
-    const backup = this.backupPitfallLibrary();
+    let backup;
+    try {
+      backup = this.backupPitfallLibrary();
+    } catch (e) {
+      return { ok: false, status: 'aborted', error: `备份失败：${shortError(e)}`, drafts: [] };
+    }
     if (!backup.ok) return { ok: false, status: 'aborted', error: backup.error || '备份失败', backup, drafts: [] };
 
     const endCheck = await this._acquireCheck();
