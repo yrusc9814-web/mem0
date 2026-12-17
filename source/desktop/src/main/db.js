@@ -15,8 +15,12 @@ const { dataDir } = require('./paths');
 const SCHEMA_VERSION = 2;
 /** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
 const SKIP_AGENT_TASKS_KV = 'skip_agent_tasks';
+/** T10-fix P4：开关代次。每次切换「不抓取 AI 执行记录」+1，重开时据此无条件重判一次 */
+const SKIP_AGENT_TASKS_GEN_KV = 'skip_agent_tasks_gen';
 /** T10-2：已入库会话用过的判定规则版本（kv，无记录视为 0） */
 const CLASSIFY_VERSION_KV = 'classify_rules_version';
+/** T10-fix P4：上次重判时的开关代次（与版本一起决定是否要再跑一次） */
+const CLASSIFY_RECHECK_GEN_KV = 'classify_recheck_gen';
 /** T10-2：上一次弹过「发现 N 条执行记录」提示的规则版本（同一版本只提示一次） */
 const CLASSIFY_NOTICE_KV = 'classify_notice_version';
 /** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
@@ -314,8 +318,18 @@ class Store {
     return v === null || v === undefined ? true : String(v) !== '0';
   }
   setSkipAgentTasksEnabled(enabled) {
-    this.setKv(SKIP_AGENT_TASKS_KV, enabled ? '1' : '0');
+    const next = !!enabled;
+    const cur = this.getSkipAgentTasksEnabled();
+    this.setKv(SKIP_AGENT_TASKS_KV, next ? '1' : '0');
+    // T10-fix P4：开关状态真的变了才推进代次；重开时重判键随之失效，保证无条件再判一次
+    if (next !== cur) this.setKv(SKIP_AGENT_TASKS_GEN_KV, String(this.getSkipAgentTasksGeneration() + 1));
     return this.getSkipAgentTasksEnabled();
+  }
+
+  /** T10-fix P4：开关代次（kv 无记录视为 0） */
+  getSkipAgentTasksGeneration() {
+    const v = Number(this.getKv(SKIP_AGENT_TASKS_GEN_KV));
+    return Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
   }
 
   /** 读取一条 skipped 记录（不存在返回 null） */
@@ -748,7 +762,15 @@ class Store {
   }
 
   needsClassifyRecheck() {
-    return this.getClassifyRulesVersion() < CLASSIFY_RULES_VERSION;
+    if (this.getClassifyRulesVersion() < CLASSIFY_RULES_VERSION) return true;
+    // T10-fix P4：开关代次变了（重新打开）也要再跑一次，即使规则版本没变
+    return this.getClassifyRecheckGeneration() !== this.getSkipAgentTasksGeneration();
+  }
+
+  /** 上次重判时记录的开关代次 */
+  getClassifyRecheckGeneration() {
+    const v = Number(this.getKv(CLASSIFY_RECHECK_GEN_KV));
+    return Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
   }
 
   /** 当前待清理候选数（ai_kind='agent_task'，与记录页状态条同一个口径） */
@@ -824,6 +846,8 @@ class Store {
       if (i + size < rows.length) await new Promise((r) => setImmediate(r));
     }
     this.setKv(CLASSIFY_VERSION_KV, String(version));
+    // T10-fix P4：记下本次重判对应的开关代次，重新打开开关后才会再判一次
+    this.setKv(CLASSIFY_RECHECK_GEN_KV, String(this.getSkipAgentTasksGeneration()));
     const agentTask = this.countAgentTaskCandidates();
     // 同一版本只提示一次；N=0 不提示也不记版本，之后出现了仍会提示
     const notice = agentTask > 0 && Number(this.getKv(CLASSIFY_NOTICE_KV) || 0) !== version;
@@ -1012,8 +1036,15 @@ class Store {
     if (since) { where.push('c.updated_at >= ?'); args.push(since); }
     if (until) { where.push('c.updated_at <= ?'); args.push(until); }
     // 记录页：默认隐藏短会话与执行记录；show-trivial 时只隐藏执行记录。其它调用方不传则保持全量
-    if (aiKind === 'visible') where.push("COALESCE(c.ai_kind, 'chat') NOT IN ('trivial', 'agent_task')");
-    else if (aiKind === 'with-trivial') where.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
+    // T10-fix P4：用户关掉「不抓取 AI 执行记录」后不再过滤 agent_task（已标的会话照常显示）
+    const showAgent = !this.getSkipAgentTasksEnabled();
+    if (aiKind === 'visible') {
+      where.push(showAgent
+        ? "COALESCE(c.ai_kind, 'chat') <> 'trivial'"
+        : "COALESCE(c.ai_kind, 'chat') NOT IN ('trivial', 'agent_task')");
+    } else if (aiKind === 'with-trivial') {
+      if (!showAgent) where.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
+    }
     const sql = `SELECT c.id, c.source, c.title, c.original_title, c.url, c.workspace, c.created_at, c.updated_at,
         c.message_count, c.ingest_method, c.project_id, c.summary, c.decisions_json, c.next_step, c.stripped_blocks,
         COALESCE(c.ai_kind, 'chat') AS ai_kind,
