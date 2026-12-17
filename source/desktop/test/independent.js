@@ -5839,7 +5839,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       ]) assert.equal(scoreFirstMessage(`任务编号：T-1\n目标：做一件事\n${text}`).constraint, true, text);
       assert.equal(scoreFirstMessage('请不要修改任何原始会话文件，也不要新增依赖').constraint, false, '「不要修改」不是 git 约束');
       assert.equal(normalizeConstraintText('**不 `push`**'), '不 push');
-      assert.equal(CLASSIFY_RULES_VERSION, 2);
+      assert.equal(CLASSIFY_RULES_VERSION, 3);
     });
 
     await t('2l classify', 'T10 机器味：工单字段 / [MAJOR-x] / 列表+代码 / 行号 / 小标题 / 报告词；真人短句不是机器味', () => {
@@ -5883,6 +5883,37 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(classifyConversation(withFollowups(one, m, m)).kind, 'agent_task', '后续全是机器清单 → 兜底');
       assert.equal(classifyConversation(withFollowups(one, m)).kind, 'chat', '兜底要求后续 ≥2 条');
       assert.equal(classifyConversation(withFollowups(one, m, '为什么这里还报错？')).kind, 'chat', '有真人实质不兜底');
+    });
+
+    await t('2l classify', 'T10-fix P7/P8/P9：英文工单、短复核算机器味、兜底不再要求首条 ≥300 字', () => {
+      // P7：英文工单字段 + Do not push 计分；纯英文按词数过长度门槛
+      const en = [
+        'Task ID: T-014',
+        'Goal: add a bounded retry policy to the upload pipeline so transient 502 responses do not fail a whole batch. Keep the public API unchanged and add one regression test.',
+        'Scope: only `src/upload/retry.ts` and `test/upload-retry.test.ts`. Do not push, do not commit, leave the worktree dirty for the reviewer.',
+        'Acceptance: `npm test -- upload` passes; the retry count is capped at 3 and logged once; no new dependency.',
+      ].join('\n');
+      const enR = classifyConversation(first(en), { source: 'dimcode' });
+      assert.equal(enR.kind, 'agent_task', '英文工单应识别');
+      assert.ok(scoreFirstMessage(en).fields.includes('Task ID'));
+      assert.ok(scoreFirstMessage(en).constraint, 'Do not push/commit 算执行约束');
+      // P8：短复核句也是机器味；a07 那种「贴给下一个会话」算派活
+      assert.equal(isMachineAuthored('## 复核结果\n- 分页循环没有处理空数组'), true);
+      assert.equal(isMachineAuthored('审核结论：不通过。'), true);
+      const a07 = pad('目标：修掉上传队列在断网重连后重复入队的问题。现象是断网 30 秒再恢复，同一个文件会同时出现在「等待」和「上传中」两个状态里，进度条来回跳。期望队列里同一个 fileId 只允许存在一个任务。\n范围：`src/renderer/upload-queue.js`、`test/upload-queue.test.js`，其它文件一律只看不改。改完把复现步骤写在回复里，方便我贴给下一个会话继续做。');
+      const a07R = classifyConversation([{ role: 'user', content: a07 }, { role: 'user', content: '第 3 项为什么没改？' }]);
+      assert.equal(a07R.hard, true, '派活标记让软命中升为硬工单');
+      assert.equal(a07R.kind, 'agent_task');
+      // P9：兜底去掉首条 ≥300 字要求（首条 1 个字段 + 3 条机器后续）
+      const short = '任务编号：T-105（详情页复制全文 · 第一步）\n这次只做第一步：详情页动作区加一个「复制全文」按钮。';
+      const r1 = '## 复核结果\n- `app.js` L2660：分页循环没有处理空数组的情况。\n审核结论：不通过。';
+      const r2 = '下一步工单 T-106：加「导出 .md」，验收标准是文件名取会话标题、非法字符替换为下划线。';
+      assert.ok([...short].length < 300, '首条不足 300 字');
+      assert.equal(classifyConversation([{ role: 'user', content: short }, { role: 'user', content: r1 }, { role: 'user', content: r2 }]).kind, 'agent_task', '兜底不再看首条长度');
+      // 短句真人保护仍对不像工单的软命中生效（h05 型）
+      const softHuman = pad('目标：把设置页的「数据目录」那一行改得更像一个入口：显示当前路径、旁边一个「打开」按钮，下面一行小字说明。');
+      const h05 = withFollowups(softHuman, '为什么这里显示 0 条？');
+      assert.equal(classifyConversation(h05).kind, 'chat', '没有约束/派活的软命中仍保护真人');
     });
   }
 
@@ -6704,7 +6735,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
 
       const r = await s.reclassifyStoredConversations();
       assert.equal(r.ran, true);
-      assert.equal(r.version, 2);
+      assert.equal(r.version, 3);
       assert.equal(r.scanned, pack.samples.length - 2, '锁定与 restored 不参与重判');
       assert.equal(kindOf(s, ids['t005-van278-dimcode']), 'chat', '锁定会话不动');
       assert.equal(kindOf(s, ids['t006-m4-dimcode']), 'chat', 'restored 会话不动');
@@ -6714,7 +6745,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       }
       assert.equal(r.agentTask, 2, '待清理候选数 = 其余 2 条执行记录样本');
       assert.equal(r.notice, true, '首次出现候选 → 提示一次');
-      assert.equal(s.getClassifyRulesVersion(), 2);
+      assert.equal(s.getClassifyRulesVersion(), 3);
       // 已经跑完：同一版本再启动不会重跑
       const again = await s.reclassifyStoredConversations();
       assert.equal(again.ran, false);

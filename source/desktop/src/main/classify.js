@@ -15,17 +15,35 @@
  * - 后续用户消息新增「机器味」判断 isMachineAuthored，机器味消息一律不算真人实质；
  * - 软命中要 ≥2 条真人实质才回 chat，并加短句真人追问保护；
  * - 新增「全程机器对话」兜底（首条得分 ≥1，后续 ≥80% 机器味且无真人实质）。
+ *
+ * T10-fix（CLASSIFY_RULES_VERSION = 3）：
+ * - P7：工单字段/执行约束支持英文（Task ID/Goal/Scope/Acceptance/Deliverable、Do not push/commit），
+ *   纯英文首条按词数算长度门槛；
+ * - P8：复核结果/审核结论/请修/不通过/下一步工单这类短句也算机器味；首条本身就长得像工单时，
+ *   短句真人保护不再生效（派活标记也算工单特征）；
+ * - P9：全程机器对话兜底去掉「首条 ≥300 字」要求，改为「首条有工单字段或工单编号 + 后续 ≥2 条且 ≥80% 机器味」。
  */
 
 /** T10：判定规则版本。升级后由 db 对已入库 chat 会话按新规则重判（只改标记，不删除） */
-const CLASSIFY_RULES_VERSION = 2;
+const CLASSIFY_RULES_VERSION = 3;
 
-/** 工单字段（长的放前面，避免「验收标准」被「验收」抢先匹配） */
-const TICKET_LABELS = ['任务编号', '验收标准', '验收', '交付物', '交付', '目标', '范围'];
+/** 工单字段（长的放前面，避免「验收标准」被「验收」抢先匹配；英文同理 Task ID 在 ID 之前） */
+const TICKET_LABELS = ['任务编号', '验收标准', '验收', '交付物', '交付', '目标', '范围',
+  'Acceptance', 'Deliverable', 'Task ID', 'Ticket ID', 'Goal', 'Scope'];
 const TICKET_RE = new RegExp(
   `^[ \\t]*(?:#{1,6}[ \\t]*)?(?:[-*+][ \\t]*)?(?:\\*\\*)?[ \\t]*(${TICKET_LABELS.join('|')})(?:[ \\t]*\\*\\*)?[ \\t]*[:：]`,
-  'gm',
+  'gmi',
 );
+
+/** T10-fix P7：纯英文首条的长度门槛按词数算（300 中文字符 ≈ 60 英文词） */
+const ENGLISH_MIN_WORDS = 60;
+const CJK_RE = /[\u4e00-\u9fff]/;
+const LATIN_WORD_RE = /[A-Za-z][A-Za-z0-9'_-]*/g;
+/** 工单编号引用：T-006 / T-041 / VAN-224 */
+const TICKET_REF_RE = /(?:^|[^A-Za-z0-9])[A-Z]{1,5}-\d{2,}/;
+
+/** 首条开头的派活标记（「贴给下一个会话」= AI 写给下一个 AI，不是真人自己在写需求） */
+const DISPATCH_RE = /(?:贴给|交给|转给|发给|留给|供)\s*(?:下一个|下一位|下个)\s*(?:[A-Za-z]+\s*)?会话|下一个会话/;
 
 /**
  * 执行约束词（T10：改正则，命中任一即计 1 分，只加一次）。
@@ -50,6 +68,11 @@ const CONSTRAINT_RES = [
   /Gate\s*\d/i,
   /阶段\s*commit/i,
   /验收人/,
+  // T10-fix P7：英文工单约束（Do not push / do not commit / Reference only …）
+  /\bdo\s+not\s+(?:run\s+)?(?:git\s+)?(?:push|commit|reset|force)\b/i,
+  /\b(?:don'?t|never)\s+(?:run\s+)?(?:git\s+)?(?:push|commit|reset|force)\b/i,
+  /\breference\s+only\b/i,
+  /\bleave\s+the\s+worktree\s+dirty\b/i,
 ];
 
 /** 首条开头 80 字内的角色设定 */
@@ -77,6 +100,12 @@ const LINE_NO_RE = /(?:\bL\d+\s*[-~–]\s*\d+\b|:\d+\s*[-~–]\s*\d+|第\s*\d+\s
 /** 机器报告格式词 */
 const REPORT_WORDS = ['审核结论', '复核结果', '验收结果', '交付物', '下一步工单'];
 
+/**
+ * T10-fix P8：短句机器味——以这些词开头就是 AI 写给 AI 的复核/退回/下一单，
+ * 不再要求 ≥150 字（m02 的「## 复核结果」「审核结论：不通过」就是被长度门槛漏掉的）。
+ */
+const MACHINE_SHORT_RE = /^(?:#{1,6}[ \t]*)?(?:复核结果|审核结论|验收结论|验收结果|请修|不通过|下一步工单)/;
+
 /** 代码路径 / 反引号 / 函数名（机器清单的判断辅助） */
 const CODEISH_RE = /`[^`\n]+`|\b[A-Za-z_$][A-Za-z0-9_$]*\s*\(|(?:[A-Za-z]:\\[^\s，。；、）)]*|\/[\w.@-]+\/[\w.@-]+|\.{1,2}\/[\w.@-]+)|[A-Za-z0-9_-]+\.(?:js|ts|tsx|jsx|mjs|cjs|json|css|html|py|go|rs|java|kt|md|yml|yaml|sql|sh|toml)\b/;
 
@@ -98,6 +127,23 @@ function charCount(value) {
 
 function takeChars(value, n) {
   return [...String(value == null ? '' : value)].slice(0, Math.max(0, Math.trunc(Number(n) || 0))).join('');
+}
+
+/** T10-fix P7：拉丁词数（英文工单的长度口径） */
+function latinWordCount(value) {
+  const m = String(value == null ? '' : value).match(LATIN_WORD_RE);
+  return m ? m.length : 0;
+}
+
+/** T10-fix P7：纯英文（无中文）且达到词数门槛 */
+function isEnglishTicketLength(value) {
+  const s = String(value == null ? '' : value);
+  return !CJK_RE.test(s) && latinWordCount(s) >= ENGLISH_MIN_WORDS;
+}
+
+/** T10-fix P7：首条长度门槛——中文按字（≥300），纯英文按词（≥60） */
+function lengthOk(value) {
+  return charCount(value) >= 300 || isEnglishTicketLength(value);
 }
 
 /** 是否为浏览器插件（网页）来源 */
@@ -171,18 +217,23 @@ function scoreFirstMessage(text) {
   const head = takeChars(first, 80);
   const role = ROLE_WORDS.some((w) => head.includes(w));
   const constraint = hasConstraint(first);
-  const score = fieldScore + (sections ? 1 : 0) + (role ? 1 : 0) + (constraint ? 1 : 0);
-  // T10：硬工单 = 首条 ≥300 字 且 字段 ≥2 且（约束 或 字段 ≥3 或 小节结构）
-  const hard = charCount(first) >= 300 && fieldCount >= 2 && (constraint || fieldCount >= 3 || sections);
+  // T10-fix P8：派活标记（「贴给下一个会话」）与执行约束同权重，都会让软命中升为硬工单
+  const dispatch = DISPATCH_RE.test(first);
+  const okLength = lengthOk(first);
+  const score = fieldScore + (sections ? 1 : 0) + (role ? 1 : 0) + (constraint || dispatch ? 1 : 0);
+  // T10：硬工单 = 首条长度达标 且 字段 ≥2 且（约束/派活 或 字段 ≥3 或 小节结构）
+  const hard = okLength && fieldCount >= 2 && (constraint || dispatch || fieldCount >= 3 || sections);
   return {
     score,
     hard,
+    lenOk: okLength,
     fields,
     fieldCount,
     fieldScore,
     sections,
     role,
     constraint,
+    dispatch,
   };
 }
 
@@ -212,6 +263,10 @@ function isMachineAuthored(text) {
   const s = String(text == null ? '' : text);
   if (!s.trim()) return false;
   if (ticketFieldsOf(s).length >= 2) return true;
+  if (MACHINE_SHORT_RE.test(s.trim())) return true;
+  // T10-fix P9：短小机器报告也认——带小标题 + 行号，或 [T-006 第 1 条] 这种条目式回报
+  if (/^\[\s*[^\]]*第\s*\d+\s*条\s*\]/.test(s.trim())) return true;
+  if (headingCount(s) >= 1 && (LINE_NO_RE.test(s) || /\bL\d+\b/.test(s))) return true;
   if (MACHINE_MARK_RE.test(s)) return true;
   if (listLineCount(s) >= 3 && CODEISH_RE.test(s)) return true;
   const len = charCount(s);
@@ -286,7 +341,9 @@ function classifyConversation(messages, { source = '', strippedBlocks = 0 } = {}
   const first = users.length ? String(users[0]).trim() : '';
   const scored = scoreFirstMessage(first);
   const followups = users.slice(1);
-  const lenOk = charCount(first) >= 300;
+  const lenOk = scored.lenOk;
+  // T10-fix P8：首条自己就长得像工单（硬工单/带派活标记），短句真人保护不生效
+  const ticketShaped = scored.hard || scored.dispatch;
   // 网页来源降权：只靠角色设定 + 小标题得分、没有工单字段与执行约束 → 交给模型兜底
   const webDowngrade = isWebSource(source) && scored.fieldCount === 0 && !scored.constraint;
 
@@ -310,14 +367,21 @@ function classifyConversation(messages, { source = '', strippedBlocks = 0 } = {}
     } else {
       // 软命中：真人实质 ≥2 才回到 chat
       if (humanSubstantive >= 2) agentTask = false;
-      // 真人保护：有任意一条短句真人追问 → 软命中一律回到 chat
-      if (agentTask && humanShort) agentTask = false;
+      // 真人保护：有任意一条短句真人追问 → 软命中回到 chat（首条本身像工单时不保护）
+      if (agentTask && humanShort && !ticketShaped) agentTask = false;
     }
   }
 
-  // T10 兜底：全程机器对话（首条得分 ≥1，后续 ≥2 条且 ≥80% 机器味、真人实质 0 条）
-  if (!agentTask && lenOk && scored.score >= 1 && !webDowngrade && followups.length >= 2) {
-    if (machineCount / followups.length >= 0.8 && humanSubstantive === 0) agentTask = true;
+  // T10 兜底：全程机器对话（后续 ≥2 条且 ≥80% 机器味、无真人实质）。
+  // T10-fix P9：不再要求首条 ≥300 字，改成「首条有工单特征（得分/工单编号）」；
+  // 首条本身就是强工单（字段 ≥2 + 约束/派活）时，1 条 100% 机器味后续也算全程机器。
+  if (!agentTask && !webDowngrade) {
+    const strongTicket = scored.fieldCount >= 2 && (scored.constraint || scored.dispatch);
+    const enoughFollowups = followups.length >= 2 || (followups.length >= 1 && strongTicket);
+    const hasTicketSignal = scored.score >= 1 || TICKET_REF_RE.test(first);
+    if (enoughFollowups && hasTicketSignal && machineCount / followups.length >= 0.8 && humanSubstantive === 0) {
+      agentTask = true;
+    }
   }
 
   if (agentTask) return { kind: 'agent_task', score: scored.score, hard: scored.hard };
