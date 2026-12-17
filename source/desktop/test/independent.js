@@ -6854,7 +6854,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
     const skipRow = (s, id) => s.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(id) || null;
     const backups = () => fs.readdirSync(path.join(dataDir(), 'backups'));
 
-    await t('2s 批量删除', '不勾「不再抓取」：单事务删除 + deleted 备份可回读 + deleted_conversations 墓碑；隶属事项保留且会话数刷新', () => {
+    await t('2s 批量删除', '不勾「不再抓取」：分块删除（每 50 条让出）+ deleted 备份可回读 + deleted_conversations 墓碑；隶属事项保留且会话数刷新', async () => {
       const s = freshStore();
       const p1 = s.saveProject({ name: '事项甲' });
       const p2 = s.saveProject({ name: '事项乙' });
@@ -6867,7 +6867,7 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.updateConversationMeta(b, { projectId: p1.id });
       s.updateConversationMeta(c, { projectId: p2.id });
       assert.equal(s.listConversations({ projectId: p1.id }).length, 2);
-      const r = s.deleteConversations([a, b], { neverRecapture: false });
+      const r = await s.deleteConversations([a, b], { neverRecapture: false });
       assert.equal(r.deleted, 2);
       assert.match(r.backupFile, /^deleted-[\w:.-]+\.json$/i);
       assert.deepEqual(r.projects, [p1.id], '返回受影响的事项 id，供界面刷新');
@@ -6896,10 +6896,10 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.close();
     });
 
-    await t('2s 批量删除', '勾「以后不再抓取」：写 skipped(manual_delete)，不写墓碑；有新消息也不再入库；可恢复抓取', () => {
+    await t('2s 批量删除', '勾「以后不再抓取」：写 skipped(manual_delete)，不写墓碑；有新消息也不再入库；可恢复抓取', async () => {
       const s = freshStore();
       const a = mk(s, 'bd-never', '不再抓取的会话');
-      const r = s.deleteConversations([a], { neverRecapture: true });
+      const r = await s.deleteConversations([a], { neverRecapture: true });
       assert.equal(r.deleted, 1);
       const row = skipRow(s, a);
       assert.ok(row, '写入 skipped_conversations');
@@ -6925,14 +6925,14 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.close();
     });
 
-    await t('2s 批量删除', '中途失败整体回滚：会话、消息、墓碑、skipped 全部保持原样，备份已落盘但没删数据', () => {
+    await t('2s 批量删除', '中途失败整体回滚：会话、消息、墓碑、skipped 全部保持原样，备份已落盘但没删数据', async () => {
       const s = freshStore();
       const beforeSet = new Set(backups());
       const a = mk(s, 'bd-rb-a', '回滚会话甲');
       const b = mk(s, 'bd-rb-b', '回滚会话乙');
       s.db.exec(`CREATE TRIGGER t10_bd_boom BEFORE DELETE ON conversations
         WHEN old.external_id = 'bd-rb-b' BEGIN SELECT RAISE(ABORT, 't10-injected'); END;`);
-      assert.throws(() => s.deleteConversations([a, b], { neverRecapture: true }), /t10-injected/);
+      await assert.rejects(() => s.deleteConversations([a, b], { neverRecapture: true }), /t10-injected/);
       s.db.exec('DROP TRIGGER t10_bd_boom');
       for (const id of [a, b]) {
         assert.ok(hasConv(s, id), '整批回滚：会话还在');
@@ -6945,16 +6945,16 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       const pack = JSON.parse(fs.readFileSync(path.join(dataDir(), 'backups', bd[0]), 'utf8'));
       assert.equal(pack.conversations.length, 2);
       // 修复后重试成功
-      const r = s.deleteConversations([a, b], { neverRecapture: false });
+      const r = await s.deleteConversations([a, b], { neverRecapture: false });
       assert.equal(r.deleted, 2);
       s.close();
     });
 
-    await t('2s 批量删除', '空输入 / 不存在的 id：不写备份、不报错；单条删除行为保持 deleted 墓碑', () => {
+    await t('2s 批量删除', '空输入 / 不存在的 id：不写备份、不报错；单条删除行为保持 deleted 墓碑', async () => {
       const s = freshStore();
       const before = backups().length;
-      assert.deepEqual(s.deleteConversations([], { neverRecapture: true }), { deleted: 0, backupFile: '', projects: [] });
-      assert.deepEqual(s.deleteConversations(['ghost-id'], {}), { deleted: 0, backupFile: '', projects: [] });
+      assert.deepEqual(await s.deleteConversations([], { neverRecapture: true }), { deleted: 0, backupFile: '', projects: [] });
+      assert.deepEqual(await s.deleteConversations(['ghost-id'], {}), { deleted: 0, backupFile: '', projects: [] });
       assert.equal(backups().length, before, '没有可删会话时不产生备份');
       const a = mk(s, 'bd-single', '单条删除');
       s.deleteConversation(a);

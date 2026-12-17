@@ -536,13 +536,13 @@ function registerIpc() {
     }
   }));
 
-  // T10-3：记录页批量删除（确认框在渲染层；主进程负责备份 + 单事务删除 + 两种墓碑）
+  // T10-3：记录页批量删除（确认框在渲染层；主进程负责备份 + 分块删除 + 两种墓碑）
   ipcMain.handle('deleteConversations', guard(async (ids, opts) => {
     const o = opts && typeof opts === 'object' ? opts : {};
     // 先暂停整理队列并等当前一条结束；finally 里恢复，任何失败都不让队列停住
     if (aiOrganizer) await aiOrganizer.pause();
     try {
-      const result = store.deleteConversations(ids, { neverRecapture: !!o.neverRecapture });
+      const result = await store.deleteConversations(ids, { neverRecapture: !!o.neverRecapture });
       const state = fullState();
       push('changed', state);
       return { ...result, state };

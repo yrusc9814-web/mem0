@@ -530,6 +530,8 @@ function confirmBatchDelete() {
   const run = async (target) => {
     const neverRecapture = !!never.checked;
     closeBatchModal();
+    // T10-fix P6：先告诉用户正在备份并删除，完成后用结果 toast 覆盖
+    toast('正在备份并删除…');
     try {
       const r = await mem0.deleteConversations(target, { neverRecapture });
       if (r && r.state) state = r.state;

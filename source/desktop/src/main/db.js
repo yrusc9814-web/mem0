@@ -1347,20 +1347,23 @@ class Store {
   }
 
   /**
-   * T10-3：记录页批量删除（单事务）。与单条删除的区别只在墓碑类型与备份：
-   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/deleted-<时间戳>.json 并回读校验，失败不删；
+   * T10-3：记录页批量删除（每 50 条一个事务）。与单条删除的区别只在墓碑类型与备份：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/deleted-*.json 并回读校验，失败不删；
    * 2. neverRecapture=true → 写 skipped_conversations(reason='manual_delete')，以后有新消息也不再抓取，
    *    设置页「已跳过的执行记录」里可恢复抓取（有备份时直接从备份写回）；
    * 3. neverRecapture=false → 沿用 deleted_conversations 墓碑，有新消息会回来（与单条删除一致）；
    * 4. 只删 conversations / messages，不动事项、踩坑卡与记忆。
-   * 返回 { deleted, backupFile, projects }（projects 为受影响的事项 id，供界面刷新会话数）。
+   * T10-fix P6：每 50 条一个事务、之间 await setImmediate 让出事件循环，界面不冻结；
+   * 中途失败时用内存里的完整快照把已删的批次补回去（对外仍是「全有或全无」）。
+   * 返回 Promise<{ deleted, backupFile, projects }>。
    */
-  deleteConversations(ids, { neverRecapture = false } = {}) {
+  async deleteConversations(ids, { neverRecapture = false } = {}) {
     const picks = this._collectConversationPicks(ids);
     if (!picks.length) return { deleted: 0, backupFile: '', projects: [] };
     const backupFile = this._exportConversationsBackup(picks, {
       prefix: 'deleted', version: 'mem0-deleted-conversations-backup-v1', action: '删除',
     });
+    const priorSkips = picks.map((c) => this.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(c.id));
     const now = Date.now();
     const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
       user_turns, msg_count, reason, project_id, backup_file, skipped_at)
@@ -1373,22 +1376,76 @@ class Store {
     const insTomb = this.db.prepare('INSERT OR REPLACE INTO deleted_conversations (id, msg_count, deleted_at) VALUES (?, ?, ?)');
     const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
     const delConv = this.db.prepare('DELETE FROM conversations WHERE id = ?');
-    this.tx(() => {
-      for (const c of picks) {
-        const prior = priorLocator.get(c.id);
-        const locator = c.url || (prior && prior.source_locator) || null;
-        delMsgs.run(c.id);
-        delConv.run(c.id);
-        if (neverRecapture) {
-          insSkip.run(c.id, c.source, locator, c.title || '',
-            firstUserText(c.messages).slice(0, 120), countUserTurns(c.messages), c.messages.length,
-            c.project_id == null ? null : c.project_id, backupFile, now);
-        } else {
-          insTomb.run(c.id, c.messages.length, now);
-        }
+    const CHUNK = 50;
+    const done = [];
+    try {
+      for (let i = 0; i < picks.length; i += CHUNK) {
+        const chunk = picks.slice(i, i + CHUNK);
+        this.tx(() => {
+          for (const c of chunk) {
+            const prior = priorLocator.get(c.id);
+            const locator = c.url || (prior && prior.source_locator) || null;
+            delMsgs.run(c.id);
+            delConv.run(c.id);
+            if (neverRecapture) {
+              insSkip.run(c.id, c.source, locator, c.title || '',
+                firstUserText(c.messages).slice(0, 120), countUserTurns(c.messages), c.messages.length,
+                c.project_id == null ? null : c.project_id, backupFile, now);
+            } else {
+              insTomb.run(c.id, c.messages.length, now);
+            }
+          }
+        });
+        done.push(...chunk);
+        // 让出事件循环（最后一批之后不用让）
+        if (i + CHUNK < picks.length) await new Promise((r) => setImmediate(r));
       }
-    });
+    } catch (e) {
+      // 补回已经删掉的批次，再抛出原错误：调用方看到的是「整体失败、数据不动」
+      this._restoreDeletedPicks(done, { neverRecapture, priorSkips: priorSkips.slice(0, done.length) });
+      throw e;
+    }
     return { deleted: picks.length, backupFile, projects: [...new Set(picks.map((c) => c.project_id).filter(Boolean))] };
+  }
+
+  /** 会话表的列名（批量删除失败补偿用；缓存一次） */
+  _conversationColumns() {
+    if (!this._convCols) this._convCols = this.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
+    return this._convCols;
+  }
+
+  /**
+   * T10-fix P6：把批量删除中途失败时已经删掉的会话按内存快照写回（会话、消息、墓碑、skipped）。
+   * 快照来自 _collectConversationPicks，字段与删除前一致；FTS 由 messages 的触发器同步。
+   */
+  _restoreDeletedPicks(picks, { neverRecapture = false, priorSkips = [] } = {}) {
+    if (!picks.length) return;
+    const cols = this._conversationColumns();
+    const insConv = this.db.prepare(`INSERT OR REPLACE INTO conversations(${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`);
+    const insMsg = this.db.prepare('INSERT OR REPLACE INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+    const delTomb = this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?');
+    const delSkip = this.db.prepare('DELETE FROM skipped_conversations WHERE id = ?');
+    const insSkipPrior = this.db.prepare(`INSERT OR REPLACE INTO skipped_conversations(id, source, source_locator, title, first_line,
+      user_turns, msg_count, reason, project_id, backup_file, skipped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    this.tx(() => {
+      picks.forEach((c, i) => {
+        insConv.run(...cols.map((k) => (c[k] === undefined ? null : c[k])));
+        for (const m of c.messages) {
+          insMsg.run(hash(c.id, String(m.seq)), c.id, m.seq, m.role, m.content, m.createdAt ?? null);
+        }
+        if (!neverRecapture) {
+          delTomb.run(c.id);
+        } else {
+          const prior = priorSkips[i];
+          if (prior) {
+            insSkipPrior.run(prior.id, prior.source, prior.source_locator, prior.title, prior.first_line,
+              prior.user_turns, prior.msg_count, prior.reason, prior.project_id, prior.backup_file, prior.skipped_at);
+          } else {
+            delSkip.run(c.id);
+          }
+        }
+      });
+    });
   }
 
   // ---------- MCP：今日互通计数 ----------
