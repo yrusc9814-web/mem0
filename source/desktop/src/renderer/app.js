@@ -600,6 +600,16 @@ function listStatusBar(counts) {
   return h('div', { class: 'list-status-bar' }, ...parts);
 }
 
+/** T10-fix P12：栏太窄时把工具条收成图标按钮，文案不换行（文案仍在 DOM 里，供读屏与测试） */
+function applyMsCompact() {
+  const list = $('#list');
+  if (!list || !list.querySelector) return;
+  const bar = list.querySelector('.list-ms-bar.on');
+  if (!bar) return;
+  const w = Number(list.clientWidth) || 0;
+  bar.classList.toggle('ms-compact', w > 0 && w < 420);
+}
+window.addEventListener('resize', applyMsCompact);
 async function renderList() {
   const seq = ++listSeq;
   const sources = selected.size ? [...selected] : undefined;
@@ -659,6 +669,7 @@ async function renderList() {
     if (x) x.listCount(rows.length);
   }
   fill(list, ...out);
+  applyMsCompact();
 }
 
 // ---------- 会话详情分页 ----------
@@ -1119,10 +1130,19 @@ function toast(msg) {
  * T10-2：重判后首次发现待清理执行记录时提示一次（同一规则版本主进程只推一次）。
  * 点击整条 toast 直接打开清理预览（预览 → 备份 → 删除，与设置页同一流程）。
  */
+const AGENT_NOTICE_KEY = 'mem0.classifyNoticeVersion';
 function toastAgentTaskNotice(p) {
   const n = Math.max(0, Number(p && p.agentTask) || 0);
   const x = ext();
   if (!n || !x || !x.openAgentTaskCleanup) return;
+  // T10-fix P12：同一规则版本只提示一次（窗口重建/页面刷新后不再重复弹）
+  const version = String((p && p.version) || '');
+  if (version) {
+    let seen = '';
+    try { seen = localStorage.getItem(AGENT_NOTICE_KEY) || ''; } catch { /* 存储不可用就照常提示 */ }
+    if (seen === version) return;
+    try { localStorage.setItem(AGENT_NOTICE_KEY, version); } catch { /* 同上 */ }
+  }
   dropToast();
   const open = () => { dropToast(); x.openAgentTaskCleanup(); };
   const el = h('div', { class: 'toast toast-click', role: 'status', title: '打开清理预览', onclick: open },

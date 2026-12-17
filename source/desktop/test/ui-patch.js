@@ -3480,6 +3480,23 @@ const W = PANEL_WIDTH + INSET * 2;
     assert.equal(A.byClass(A.el('list'), 'ms-box').length, 0);
   });
 
+  await test('T10-fix P12：同一规则版本只提示一次；窄栏工具条不换行（图标化 + 短文案）', async () => {
+    const body = A.ctx.document.body;
+    for (const t of A.byClass(body, 'toast')) t.remove();
+    A.ctx.localStorage.removeItem('mem0.classifyNoticeVersion');
+    A.subs.classifyNotice({ version: 9, agentTask: 3 });
+    await tick2();
+    assert.equal(A.byClass(body, 'toast').filter((n) => A.text(n).includes('发现 3 条')).length, 1, '首次提示');
+    for (const t of A.byClass(body, 'toast')) t.remove();
+    A.subs.classifyNotice({ version: 9, agentTask: 3 });
+    await tick2();
+    assert.equal(A.byClass(body, 'toast').filter((n) => A.text(n).includes('发现 3 条')).length, 0, '同一版本不重复弹');
+    const css = read('src/renderer/memory-clean.css');
+    assert.match(css, /\.list-ms-bar\.on \{ flex-wrap: nowrap; \}/);
+    assert.match(css, /\.list-ms-bar\.ms-compact \.ms-lbl/);
+    assert.match(css, /\.ms-count-short/);
+  });
+
   section('11 主进程 / preload IPC 通道（SPEC 4.4 静态断言）');
   const indexSrc = read('src/main/index.js');
   const preloadSrc = read('src/preload/index.js');

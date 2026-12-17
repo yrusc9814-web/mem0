@@ -396,7 +396,15 @@
 /* T10-3：记录页多选 / 分组全选 / 行菜单 / 批量删除确认框 */
 .list-ms-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin: 0 0 8px; min-height: 22px; }
 .list-ms-bar.on { padding: 6px 10px; border-radius: 9px; background: var(--surface); }
-.list-ms-bar .ms-count { font-size: 12px; color: var(--muted); margin-right: auto; }
+.list-ms-bar .ms-count { font-size: 12px; color: var(--muted); margin-right: auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* T10-fix P12：多选工具条不换行；窄栏时只留图标，「已选 N」切成短文案 */
+.list-ms-bar.on { flex-wrap: nowrap; }
+.list-ms-bar .ms-count-short { display: none; }
+.list-ms-bar .btn { display: inline-flex; align-items: center; gap: 4px; }
+.list-ms-bar .btn svg, .list-ms-bar .quiet-btn svg { width: 13px; height: 13px; flex: none; }
+.list-ms-bar.ms-compact .quiet-btn, .list-ms-bar.ms-compact .btn { padding: 0 7px; }
+.list-ms-bar.ms-compact .ms-count-full, .list-ms-bar.ms-compact .ms-lbl { display: none; }
+.list-ms-bar.ms-compact .ms-count-short { display: inline; }
 .li.ms { display: flex; align-items: flex-start; gap: 8px; }
 .li.ms .r1 { flex: 1; min-width: 0; }
 .li.ms .snip { margin-left: 0; }
