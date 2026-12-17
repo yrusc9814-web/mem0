@@ -25,6 +25,8 @@ const CLASSIFY_RECHECK_GEN_KV = 'classify_recheck_gen';
 const CLASSIFY_NOTICE_KV = 'classify_notice_version';
 /** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
 const AI_MAX_FAILS = 3;
+/** T10-fix P11：每种备份前缀只保留最近 N 份 */
+const BACKUP_KEEP = 20;
 /** 跨设备记忆包格式版本（SPEC 2.2 第 4 点） */
 const MEMORY_PACK_VERSION = 'mem0-memory-pack-v1';
 
@@ -879,14 +881,15 @@ class Store {
   }
 
   /**
-   * 导出所选会话完整 JSON 到 <数据目录>/backups/<prefix>-<时间戳>.json 并回读校验条数。
+   * 导出所选会话完整 JSON 到 <数据目录>/backups/<prefix>-<时间戳>-<随机>.json 并回读校验条数。
    * 校验不一致直接抛错，调用方必须停下、不得继续删除（T9a-5 清理 / T10-3 批量删除共用）。
+   * T10-fix P11：文件名带随机后缀（同一毫秒两次删除不会互相覆盖），每种前缀只保留最近 BACKUP_KEEP 份。
    */
   _exportConversationsBackup(picks, { prefix, version, action = '清理' } = {}) {
     const dir = path.join(dataDir(), 'backups');
     fs.mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFile = `${prefix}-${stamp}.json`;
+    const backupFile = `${prefix}-${stamp}-${crypto.randomBytes(3).toString('hex')}.json`;
     const fullPath = path.join(dir, backupFile);
     const payload = {
       version,
@@ -904,7 +907,34 @@ class Store {
     if (checkConvs !== picks.length || checkMsgs !== expectedMsgs) {
       throw new Error(`备份校验失败：会话或消息条数不一致，已中止${action}`);
     }
+    this._pruneBackups(dir, prefix);
     return backupFile;
+  }
+
+  /**
+   * T10-fix P11：同前缀的备份只保留最近 BACKUP_KEEP 份（按修改时间，最旧先删）。
+   * 清理是尽力而为：删不掉（被占用/权限）不影响本次删除，下次再试。
+   */
+  _pruneBackups(dir, prefix, keep = BACKUP_KEEP) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir).filter((n) => n.startsWith(`${prefix}-`) && n.endsWith('.json'));
+    } catch {
+      return;
+    }
+    if (names.length <= keep) return;
+    const aged = [];
+    for (const n of names) {
+      try {
+        aged.push({ n, t: fs.statSync(path.join(dir, n)).mtimeMs });
+      } catch {
+        // 刚被别的进程删掉：忽略
+      }
+    }
+    aged.sort((a, b) => a.t - b.t);
+    for (const { n } of aged.slice(0, Math.max(0, aged.length - keep))) {
+      try { fs.unlinkSync(path.join(dir, n)); } catch { /* 尽力而为 */ }
+    }
   }
 
   /**

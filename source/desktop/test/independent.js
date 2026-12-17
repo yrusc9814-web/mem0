@@ -6962,6 +6962,24 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(skipRow(s, a), null);
       s.close();
     });
+
+    await t('2s 批量删除', 'T10-fix P11：备份文件名带随机后缀、同前缀只保留最近 20 份', async () => {
+      const s = freshStore();
+      const names = [];
+      for (let i = 0; i < 23; i++) {
+        const id = mk(s, `bk-${i}`, `备份${i}`);
+        const r = await s.deleteConversations([id], { neverRecapture: false });
+        names.push(r.backupFile);
+      }
+      assert.equal(new Set(names).size, 23, '同一毫秒多次删除也不会重名');
+      assert.ok(names.every((n) => /^deleted-.*-[0-9a-f]{6}\.json$/.test(n)), `随机后缀：${names[0]}`);
+      const left = fs.readdirSync(path.join(dataDir(), 'backups')).filter((n) => n.startsWith('deleted-'));
+      assert.ok(left.length <= 20, `每种前缀只保留最近 20 份，实际 ${left.length}`);
+      assert.ok(left.includes(names[names.length - 1]), '最新一份还在');
+      assert.ok(!left.includes(names[0]), '最旧的一份被清掉');
+      s.close();
+    });
+
   }
 
   // =====================================================================
