@@ -691,19 +691,21 @@ class Store {
 
   /** 记录页状态条：当前来源范围内的短会话 / 执行记录条数 */
   conversationKindCounts({ sources } = {}) {
-    const where = [];
+    const where = ['c.title_locked = 0 AND c.project_locked = 0 AND c.summary_locked = 0'];
     const args = [];
     if (sources && sources.length) {
-      where.push(`source IN (${sources.map(() => '?').join(',')})`);
+      where.push(`c.source IN (${sources.map(() => '?').join(',')})`);
       args.push(...sources);
     }
+    // T10-fix P5：口径与清理预览一致——锁定会话不算；开关关闭时不再提示待清理
+    const showAgent = this.getSkipAgentTasksEnabled();
     const row = this.db.prepare(`SELECT
-      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'trivial' THEN 1 ELSE 0 END) AS trivial,
-      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'agent_task' THEN 1 ELSE 0 END) AS agent_task
-      FROM conversations ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args);
+      SUM(CASE WHEN COALESCE(c.ai_kind, 'chat') = 'trivial' THEN 1 ELSE 0 END) AS trivial,
+      SUM(CASE WHEN COALESCE(c.ai_kind, 'chat') = 'agent_task' THEN 1 ELSE 0 END) AS agent_task
+      FROM conversations c ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args);
     return {
       trivial: Number(row && row.trivial) || 0,
-      agentTask: Number(row && row.agent_task) || 0,
+      agentTask: showAgent ? Number(row && row.agent_task) || 0 : 0,
     };
   }
 
@@ -713,6 +715,8 @@ class Store {
    * 会话多时每 15ms 让出一次事件循环，避免卡住主线程。
    */
   async previewAgentTaskCleanup() {
+    // T10-fix P5：开关关闭时「待清理」不再存在（列表里已经直出这些会话），预览同步清空
+    if (!this.getSkipAgentTasksEnabled()) return [];
     const rows = this.db.prepare(`SELECT c.id, c.source, c.title, c.project_id, c.updated_at, c.message_count, c.stripped_blocks,
         COALESCE(c.ai_kind, 'chat') AS ai_kind
       FROM conversations c
@@ -773,9 +777,12 @@ class Store {
     return Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
   }
 
-  /** 当前待清理候选数（ai_kind='agent_task'，与记录页状态条同一个口径） */
+  /** 当前待清理候选数（ai_kind='agent_task'；T10-fix P5：与清理预览同口径，排除锁定与关闭开关的情况） */
   countAgentTaskCandidates() {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM conversations WHERE COALESCE(ai_kind, 'chat') = 'agent_task'").get();
+    if (!this.getSkipAgentTasksEnabled()) return 0;
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM conversations
+      WHERE COALESCE(ai_kind, 'chat') = 'agent_task'
+        AND title_locked = 0 AND project_locked = 0 AND summary_locked = 0`).get();
     return Number(row && row.n) || 0;
   }
 

@@ -6796,6 +6796,39 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       s.close();
     });
 
+    await t('2r 重判', 'T10-fix P4/P5：关闭开关时记录页不过滤 agent_task、计数与预览为 0；重开时同一版本也再判一次', async () => {
+      const { s, ids } = oldStore();
+      const first = await s.reclassifyStoredConversations();
+      assert.equal(first.ran, true);
+      assert.equal(first.version, 3);
+      const markedNames = pack.samples.filter((x) => x.expect === 'agent_task').map((x) => x.name);
+      const markedIds = markedNames.map((n) => ids[n]);
+      for (const id of markedIds) {
+        assert.ok(!s.listConversations({ aiKind: 'visible' }).some((x) => x.id === id), `${id} 默认隐藏`);
+      }
+      // 关闭开关：列表不过滤，也不再算「待清理」
+      s.setSkipAgentTasksEnabled(false);
+      for (const id of markedIds) {
+        assert.ok(s.listConversations({ aiKind: 'visible' }).some((x) => x.id === id), `${id} 关闭后应显示`);
+      }
+      assert.equal(s.conversationKindCounts().agentTask, 0, '关闭时状态条不提示');
+      assert.equal(s.countAgentTaskCandidates(), 0);
+      assert.equal((await s.previewAgentTaskCleanup()).length, 0, '关闭时预览为空');
+      // 重新打开：规则版本没变，但开关代次变了 → 无条件再判一次
+      s.setSkipAgentTasksEnabled(true);
+      assert.equal(s.needsClassifyRecheck(), true, '开关代次变化应要求重判');
+      const again = await s.reclassifyStoredConversations();
+      assert.equal(again.ran, true);
+      assert.equal(again.version, 3);
+      assert.ok(s.conversationKindCounts().agentTask >= markedIds.length, '重开后恢复待清理计数');
+      assert.ok((await s.previewAgentTaskCleanup()).some((x) => x.id === markedIds[0]));
+      s.setSkipAgentTasksEnabled(false);
+      s.setSkipAgentTasksEnabled(true);
+      const third = await s.reclassifyStoredConversations();
+      assert.equal(third.ran, true, '再切换一次仍会重判');
+      s.close();
+    });
+
     await t('2r 重判', 'index.js：启动后台重判并推 changed / classify-notice；开关重新开启时补跑', () => {
       const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
       assert.match(src, /reclassifyStoredConversations\(\{ batchSize: 200 \}\)/);
