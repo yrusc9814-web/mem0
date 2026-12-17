@@ -177,7 +177,10 @@ let msMode = false;
 const msSel = new Set();
 let msRows = [];
 let msRowData = [];
-let msAnchor = -1;
+// T10-fix P2：Shift 连选锚点用「当前渲染顺序里的行 id」，不再用时间序下标
+let msAnchor = '';
+// T10-fix P3/P10：选中项的来源与归属元数据（跨筛选/搜索保留，确认框按它算文件夹数）
+const msMeta = new Map();
 const selected = new Set(); // 来源筛选：空集合 = 全部来源
 // 记忆页 / 事项 / AI 整理等 0.6.0 新能力由 memory.js 挂到 window.mem0Ext（单测只跑本文件时为空，全部可选）
 const ext = () => window.mem0Ext || null;
@@ -195,7 +198,7 @@ document.addEventListener('keydown', (e) => {
 // ---------- 导航 ----------
 function show(v) {
   // T10-3：离开记录页退出多选（已选一并清掉）
-  if (v !== 'records' && msMode) { msMode = false; msSel.clear(); msRows = []; msAnchor = -1; closeRowMenu(); }
+  if (v !== 'records' && msMode) { msMode = false; msSel.clear(); msRows = []; msAnchor = ''; closeRowMenu(); }
   view = v;
   $$('.view').forEach((e) => e.classList.toggle('on', e.id === `view-${v}`));
   $$('.nav').forEach((e) => e.classList.toggle('on', e.dataset.view === v));
@@ -389,12 +392,28 @@ function rowMenu(r, groupIds) {
 }
 
 const groupAllSelected = (ids) => ids.length > 0 && ids.every((id) => msSel.has(id));
-function setSelection(ids) { msSel.clear(); for (const id of ids) msSel.add(id); msAnchor = -1; }
+function setSelection(ids) { msSel.clear(); for (const id of ids) msSel.add(id); msAnchor = ''; }
 function toggleGroupSel(ids) {
   const all = groupAllSelected(ids);
   for (const id of ids) { if (all) msSel.delete(id); else msSel.add(id); }
-  msAnchor = -1;
+  msAnchor = '';
   renderListKeepingScroll();
+}
+/** T10-fix P3/P10：记住一行的来源与归属（搜索命中的行没有 project_id，保留旧值） */
+function rememberMeta(id, source, projectId) {
+  if (!id) return;
+  const prev = msMeta.get(id) || {};
+  msMeta.set(id, {
+    source: source || prev.source || '',
+    project_id: projectId === undefined ? (prev.project_id || '') : (projectId || ''),
+  });
+}
+/** 当前列表（筛选/搜索命中的全部 id，含折叠分组）里已选的条数 */
+function visibleSelectedCount() {
+  const pool = new Set(msRows);
+  let n = 0;
+  for (const id of msSel) if (pool.has(id)) n++;
+  return n;
 }
 /** 「⋯ → 删除本组全部会话」= 勾选整组后直接弹确认框 */
 function selectGroupAndDelete(ids) {
@@ -403,16 +422,35 @@ function selectGroupAndDelete(ids) {
   renderListKeepingScroll();
   confirmBatchDelete();
 }
-/** 多选模式：点行 = 勾选（Shift 连选），不打开详情 */
+/** 当前渲染出来的多选行顺序（事项分组会按项目重排，必须用 DOM 顺序，不能用时间序 msRows） */
+function renderedMsIds() {
+  // 直接走 #list 的子节点树（真实 DOM 与单测的最小假 DOM 都能用），不依赖选择器实现
+  const out = [];
+  const walk = (node) => {
+    for (const child of (node && node.children) || []) {
+      const cls = String(child.className || '').split(/\s+/);
+      if (cls.includes('li') && cls.includes('ms')) {
+        const id = child.getAttribute ? child.getAttribute('data-id') : (child.dataset && child.dataset.id);
+        if (id) out.push(id);
+      }
+      if (child.children && child.children.length) walk(child);
+    }
+  };
+  walk($('#list'));
+  return out;
+}
+/** 多选模式：点行 = 勾选（Shift 连选按当前渲染顺序），不打开详情 */
 function toggleRowSel(id, e) {
-  const idx = msRows.indexOf(id);
+  const order = renderedMsIds();
+  const idx = order.indexOf(id);
   const next = !msSel.has(id);
-  if (e && e.shiftKey && msAnchor >= 0 && idx >= 0) {
-    const a = Math.min(msAnchor, idx);
-    const b = Math.max(msAnchor, idx);
-    for (let i = a; i <= b; i++) { if (next) msSel.add(msRows[i]); else msSel.delete(msRows[i]); }
+  const anchorIdx = msAnchor ? order.indexOf(msAnchor) : -1;
+  if (e && e.shiftKey && anchorIdx >= 0 && idx >= 0) {
+    const a = Math.min(anchorIdx, idx);
+    const b = Math.max(anchorIdx, idx);
+    for (let i = a; i <= b; i++) { if (next) msSel.add(order[i]); else msSel.delete(order[i]); }
   } else if (next) msSel.add(id); else msSel.delete(id);
-  msAnchor = idx;
+  msAnchor = id;
   renderListKeepingScroll();
 }
 /** 多选模式下的一条会话（复选框 + 原内容，点击勾选而不是打开详情） */
@@ -441,20 +479,26 @@ function groupHeader(label, ids) {
   if (!msMode) return h('div', { class: 'grp' }, label);
   return h('div', { class: 'grp grp-ms' }, msGroupBox(ids), h('span', { class: 'grp-txt' }, label));
 }
-/** 顶部多选工具条：未进入时只有「多选」；进入后显示已选数 / 全选当前列表 / 取消 / 删除所选 */
+/** 顶部多选工具条：未进入时只有「多选」；进入后显示已选数 / 可见数 / 全选 / 取消 / 删除所选 */
 function msToolbar() {
   if (!msMode) {
     return h('div', { class: 'list-ms-bar' },
-      h('button', { class: 'quiet-btn ms-enter', type: 'button', onclick: () => { msMode = true; msAnchor = -1; renderList(); } }, '多选'));
+      h('button', { class: 'quiet-btn ms-enter', type: 'button', onclick: () => { msMode = true; msAnchor = ''; renderList(); } }, '多选'));
   }
   const n = msSel.size;
+  // T10-fix P3：切换筛选/搜索后工具条同时给「已选」与「当前可见」两个数字
+  const visible = visibleSelectedCount();
   return h('div', { class: 'list-ms-bar on' },
-    h('span', { class: 'ms-count' }, `已选 ${nf.format(n)} 条`),
-    h('button', { class: 'quiet-btn ms-all', type: 'button', onclick: () => { setSelection(msRows); renderListKeepingScroll(); } }, '全选当前列表'),
-    h('button', { class: 'quiet-btn ms-cancel', type: 'button', onclick: () => { msMode = false; msSel.clear(); msAnchor = -1; renderList(); } }, '取消'),
+    h('span', { class: 'ms-count' },
+      h('span', { class: 'ms-count-full' }, `已选 ${nf.format(n)} 条 / 可见 ${nf.format(visible)} 条`),
+      h('span', { class: 'ms-count-short' }, `已选 ${nf.format(n)} / 可见 ${nf.format(visible)}`)),
+    h('button', { class: 'quiet-btn ms-all', type: 'button', title: '全选当前列表', onclick: () => { setSelection(msRows); renderListKeepingScroll(); } },
+      icon('check', 'i-ms'), h('span', { class: 'ms-lbl' }, '全选当前列表')),
+    h('button', { class: 'quiet-btn ms-cancel', type: 'button', title: '取消多选', onclick: () => { msMode = false; msSel.clear(); msAnchor = ''; renderList(); } },
+      icon('close', 'i-ms'), h('span', { class: 'ms-lbl' }, '取消')),
     h('button', {
-      class: 'btn pri sm ms-del', type: 'button', disabled: n === 0, onclick: () => confirmBatchDelete(),
-    }, n ? `删除所选（${n}）` : '删除所选'));
+      class: 'btn pri sm ms-del', type: 'button', disabled: n === 0 || visible === 0, onclick: () => confirmBatchDelete(),
+    }, icon('trash', 'i-ms'), h('span', { class: 'ms-lbl' }, n ? `删除所选（${n}）` : '删除所选')));
 }
 /** 多选下切换筛选/搜索保留已选：重绘列表但还原滚动位置 */
 function renderListKeepingScroll() {
@@ -467,42 +511,54 @@ function renderListKeepingScroll() {
 let msModal = null;
 function closeBatchModal() { if (msModal) { const el = msModal; msModal = null; el.remove(); } }
 
-/** 「删除所选」确认框：写明条数与文件夹数，默认勾选「以后这些会话有新消息也不再抓取」 */
+/**
+ * 「删除所选」确认框：T10-fix P3/P10 写明「总数 / 当前可见 / 其他筛选下」与文件夹数，
+ * 可见 0 条时禁用删除；总数与可见数不一致时提供「只删可见的」。
+ */
 function confirmBatchDelete() {
   const ids = [...msSel];
   if (!ids.length) return;
   closeBatchModal();
+  const pool = new Set(msRows);
+  const visible = ids.filter((id) => pool.has(id));
+  const hidden = ids.filter((id) => !pool.has(id));
   // 文件夹 = 事项分组；「未归入事项」也算一组，与记录页按事项分组的口径一致。
-  // 搜索结果不带 project_id：查不到归属的按「未归入」计，保证文案里不会出现 0 个文件夹
-  const known = new Map(msRowData.map((r) => [r.id, r.project_id || '']));
-  const folders = new Set(ids.map((id) => (known.has(id) ? known.get(id) : ''))).size;
+  // T10-fix P10：按选中时记下的 project_id 算，不再依赖当前列表（搜索/筛选后也不会算错）
+  const folders = new Set(ids.map((id) => (msMeta.get(id) || {}).project_id || '')).size;
   const never = h('input', { class: 'ms-never', type: 'checkbox', id: 'ms-never' });
   never.checked = true;
-  const run = async () => {
+  const run = async (target) => {
     const neverRecapture = !!never.checked;
     closeBatchModal();
     try {
-      const r = await mem0.deleteConversations(ids, { neverRecapture });
+      const r = await mem0.deleteConversations(target, { neverRecapture });
       if (r && r.state) state = r.state;
-      msMode = false; msSel.clear(); msAnchor = -1;
+      msMode = false; msSel.clear(); msAnchor = '';
       const name = String((r && r.backupFile) || '').split(/[\\/]/).pop();
-      toast(`已删除 ${(r && r.deleted) || ids.length} 条，备份：${name || '（无）'}`);
+      toast(`已删除 ${(r && r.deleted) || target.length} 条，备份：${name || '（无）'}`);
       renderAll();
       if (view === 'records') renderList();
     } catch (e) {
       toast(`删除失败：${(e && e.message) || e}`);
     }
   };
+  const canDelete = visible.length > 0;
   msModal = h('div', { class: 'modal-mask', onclick: (e) => { if (e.target === msModal) closeBatchModal(); } },
     h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '删除所选会话' },
       h('div', { class: 'modal-hd' }, '删除所选会话'),
       h('div', { class: 'modal-body' },
-        h('p', { class: 'modal-txt' }, `将删除 ${nf.format(ids.length)} 条会话（来自 ${nf.format(folders)} 个文件夹）`),
+        h('p', { class: 'modal-txt' }, `将删除 ${nf.format(ids.length)} 条（当前可见 ${nf.format(visible.length)} 条，其他筛选下 ${nf.format(hidden.length)} 条），来自 ${nf.format(folders)} 个文件夹`),
+        canDelete ? null : h('p', { class: 'modal-hint' }, '当前筛选下没有可见的已选会话，删除按钮已禁用；切回能看到它们的筛选再删。'),
         h('label', { class: 'modal-ck' }, never, h('span', {}, '以后这些会话有新消息也不再抓取')),
         h('p', { class: 'modal-hint' }, '删除前会自动导出 JSON 备份；事项、踩坑卡与记忆不受影响。')),
       h('div', { class: 'modal-foot' },
         h('button', { class: 'btn', type: 'button', onclick: () => closeBatchModal() }, '取消'),
-        h('button', { class: 'btn pri ms-del-ok', type: 'button', onclick: run }, '删除'))));
+        hidden.length ? h('button', {
+          class: 'btn ms-del-visible', type: 'button', disabled: !canDelete, onclick: () => run(visible),
+        }, `只删可见的（${visible.length}）`) : null,
+        h('button', {
+          class: 'btn pri ms-del-ok', type: 'button', disabled: !canDelete, onclick: () => run(ids),
+        }, '删除'))));
   document.body.append(msModal);
 }
 
@@ -554,6 +610,8 @@ async function renderList() {
     // 搜索命中就是当前列表：多选在这一屏也能用，切换搜索词保留已选
     msRows = results.map((r) => r.conversationId);
     msRowData = [];
+    // T10-fix P3/P10：搜索命中只有来源，没有归属（保留之前记下的 project_id）
+    for (const r of results) rememberMeta(r.conversationId, r.source, undefined);
     out.push(msToolbar());
     if (!results.length) out.push(h('div', { class: 'empty' }, '没有找到相关对话'));
     else out.push(h('div', { class: 'grp' }, `找到 ${results.length} 个对话`));
@@ -569,6 +627,8 @@ async function renderList() {
     if (seq !== listSeq) return;
     msRows = rows.map((r) => r.id);
     msRowData = rows;
+    // T10-fix P3/P10：选中项保存来源与归属，切换筛选后仍能正确统计文件夹
+    for (const r of rows) rememberMeta(r.id, r.source, r.project_id);
     out.push(msToolbar());
     out.push(listStatusBar(counts));
     if (!rows.length) out.push(h('div', { class: 'empty' }, '还没有备份的对话'));

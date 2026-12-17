@@ -3365,7 +3365,7 @@ const W = PANEL_WIDTH + INSET * 2;
     let mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
     assert.ok(mask, '弹出确认框');
     const txt = A.text(mask);
-    assert.ok(txt.includes('将删除 2 条会话（来自 2 个文件夹）'), txt);
+    assert.ok(txt.includes('将删除 2 条（当前可见 2 条，其他筛选下 0 条），来自 2 个文件夹'), txt);
     assert.ok(txt.includes('以后这些会话有新消息也不再抓取'), txt);
     assert.ok(txt.includes('删除前会自动导出 JSON 备份'), txt);
     const never = A.byClass(mask, 'ms-never')[0];
@@ -3393,12 +3393,59 @@ const W = PANEL_WIDTH + INSET * 2;
     await msBtns('删除所选')[0].click();
     await tick2();
     mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
-    assert.ok(A.text(mask).includes('将删除 1 条会话（来自 1 个文件夹）'), A.text(mask));
+    assert.ok(A.text(mask).includes('将删除 1 条（当前可见 1 条，其他筛选下 0 条），来自 1 个文件夹'), A.text(mask));
     await A.all(mask).find((b) => b.tag === 'button' && A.text(b) === '删除').click();
     await tick2();
     await tick2();
     assert.equal(A.calls.deleteConversations[0].opts.neverRecapture, true, '勾选时写入 skipped');
     assertNoBadText('批量删除确认框');
+  });
+
+  await test('T10-fix P3/P10：确认框拆分「当前可见 / 其他筛选下」，只删可见的只删当前列表里的', async () => {
+    await msSetup();
+    await enterMs();
+    await msBtns('全选当前列表')[0].click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 4 条 / 可见 4 条'), `工具条：${A.text(msBar())}`);
+    // 切到 dimcode（2 条）：已选保留 4 条，但当前可见只剩 2 条
+    A.ev('state.stats.bySource = { "claude-code": 2, dimcode: 2 }');
+    A.ev('renderFilter()');
+    const dm = A.byClass(A.el('filter-menu'), 'mi').find((b) => A.text(b).includes('dimcode'));
+    await dm.click();
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 4 条 / 可见 2 条'), `切换筛选后工具条：${A.text(msBar())}`);
+    await msBtns('删除所选')[0].click();
+    await tick2();
+    const mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
+    assert.ok(mask, '弹出确认框');
+    assert.ok(A.text(mask).includes('将删除 4 条（当前可见 2 条，其他筛选下 2 条）'), A.text(mask));
+    assert.ok(A.text(mask).includes('来自 3 个文件夹'), '文件夹数按选中项自己的归属算');
+    const visibleBtn = A.all(mask).find((b) => b.tag === 'button' && A.text(b).includes('只删可见的'));
+    assert.ok(visibleBtn, '总数 ≠ 可见数时提供「只删可见的」');
+    await visibleBtn.click();
+    await tick2();
+    await tick2();
+    assert.equal(A.calls.deleteConversations.length, 1);
+    assert.equal(A.calls.deleteConversations[0].ids.slice().sort().join(','), 'm3,m4', '只删当前筛选下可见的');
+    const allSrc = A.byClass(A.el('filter-menu'), 'mi').find((b) => A.text(b).includes('全部来源'));
+    await allSrc.click();
+    await tick2();
+  });
+
+  await test('T10-fix P3：搜索 0 命中时工具条「可见 0」、删除按钮禁用', async () => {
+    await msSetup();
+    await enterMs();
+    await msRowEls()[0].click();
+    await tick2();
+    A.ev('query = "zzzz-没有这个会话"');
+    await A.ev('renderList()');
+    await tick2();
+    assert.ok(A.text(msBar()).includes('已选 1 条 / 可见 0 条'), `工具条：${A.text(msBar())}`);
+    assert.equal(msBtns('删除所选')[0].disabled, true, '可见 0 条时删除按钮禁用');
+    assert.equal(msBtns('删除所选').length, 1, '禁用但仍可见');
+    A.ev('query = ""');
+    await A.ev('renderList()');
+    await tick2();
   });
 
   await test('「⋯」菜单：删除本组全部会话 = 勾选整组后直接弹确认框', async () => {
@@ -3414,7 +3461,7 @@ const W = PANEL_WIDTH + INSET * 2;
     await tick2();
     const mask = A.byClass(A.ctx.document.body, 'modal-mask')[0];
     assert.ok(mask, '直接弹出确认框');
-    assert.ok(A.text(mask).includes('将删除 3 条会话（来自 2 个文件夹）'), A.text(mask));
+    assert.ok(A.text(mask).includes('将删除 3 条（当前可见 3 条，其他筛选下 0 条），来自 2 个文件夹'), A.text(mask));
     assert.ok(A.text(msBar()).includes('已选 3 条'), '等于勾选整组');
   });
 
