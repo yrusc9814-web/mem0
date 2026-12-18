@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('mem0', {
   deleteMemory: call('deleteMemory'),
   batchImportMemories: call('batchImportMemories'),
   splitImportText: call('splitImportText'),
+  /** T10-3：记录页批量删除（{ neverRecapture } 勾选时写入 skipped_conversations，以后不再抓取） */
+  deleteConversations: (ids, opts) => ipcRenderer.invoke('deleteConversations', ids, opts),
   /** 设置页：后台轻量 AI 自动整理配置与旧对话批处理 */
   saveAiConfig: call('saveAiConfig'),
   testAiConfig: call('testAiConfig'),
@@ -44,6 +46,8 @@ contextBridge.exposeInMainWorld('mem0', {
   listSkippedConversations: call('listSkippedConversations'),
   /** 恢复单条被跳过的执行记录（备份直接写回 / 删游标重扫 / 网页提示） */
   restoreSkippedConversation: call('restoreSkippedConversation'),
+  /** T10-2：按新规则重判完成后，首次发现待清理执行记录时的一次性提示 { version, agentTask } */
+  onClassifyNotice: on('classify-notice'),
   /** 跨设备记忆包导出 / 导入（mem0-memory-pack-v1） */
   exportMemoryPack: call('exportMemoryPack'),
   importMemoryPack: call('importMemoryPack'),

@@ -8,15 +8,25 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyConversation, isFollowupSubstantive, isWebSource } = require('./classify');
+const { classifyConversation, isFollowupSubstantive, isWebSource, CLASSIFY_RULES_VERSION } = require('./classify');
 const { primaryTagOf } = require('./pitfall');
 const { dataDir } = require('./paths');
 
 const SCHEMA_VERSION = 2;
 /** 设置项「不抓取 AI 执行记录」：kv 无记录视为开启（默认开） */
 const SKIP_AGENT_TASKS_KV = 'skip_agent_tasks';
+/** T10-fix P4：开关代次。每次切换「不抓取 AI 执行记录」+1，重开时据此无条件重判一次 */
+const SKIP_AGENT_TASKS_GEN_KV = 'skip_agent_tasks_gen';
+/** T10-2：已入库会话用过的判定规则版本（kv，无记录视为 0） */
+const CLASSIFY_VERSION_KV = 'classify_rules_version';
+/** T10-fix P4：上次重判时的开关代次（与版本一起决定是否要再跑一次） */
+const CLASSIFY_RECHECK_GEN_KV = 'classify_recheck_gen';
+/** T10-2：上一次弹过「发现 N 条执行记录」提示的规则版本（同一版本只提示一次） */
+const CLASSIFY_NOTICE_KV = 'classify_notice_version';
 /** 旧会话连续整理失败达到该次数后跳过（不占队列、不再计入待整理数） */
 const AI_MAX_FAILS = 3;
+/** T10-fix P11：每种备份前缀只保留最近 N 份 */
+const BACKUP_KEEP = 20;
 /** 跨设备记忆包格式版本（SPEC 2.2 第 4 点） */
 const MEMORY_PACK_VERSION = 'mem0-memory-pack-v1';
 
@@ -63,7 +73,7 @@ class Store {
 
   /**
    * T9a：被采集拦截 / 用户清理的执行记录表（幂等创建，不推进 SCHEMA_VERSION）。
-   * id 与 deleted_conversations 用同一套会话键；reason 取值 auto_ingest / manual_clean / restored。
+   * id 与 deleted_conversations 用同一套会话键；reason 取值 auto_ingest / manual_clean / manual_delete / restored。
    */
   ensureSkippedTables() {
     this.db.exec(`
@@ -310,8 +320,18 @@ class Store {
     return v === null || v === undefined ? true : String(v) !== '0';
   }
   setSkipAgentTasksEnabled(enabled) {
-    this.setKv(SKIP_AGENT_TASKS_KV, enabled ? '1' : '0');
+    const next = !!enabled;
+    const cur = this.getSkipAgentTasksEnabled();
+    this.setKv(SKIP_AGENT_TASKS_KV, next ? '1' : '0');
+    // T10-fix P4：开关状态真的变了才推进代次；重开时重判键随之失效，保证无条件再判一次
+    if (next !== cur) this.setKv(SKIP_AGENT_TASKS_GEN_KV, String(this.getSkipAgentTasksGeneration() + 1));
     return this.getSkipAgentTasksEnabled();
+  }
+
+  /** T10-fix P4：开关代次（kv 无记录视为 0） */
+  getSkipAgentTasksGeneration() {
+    const v = Number(this.getKv(SKIP_AGENT_TASKS_GEN_KV));
+    return Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
   }
 
   /** 读取一条 skipped 记录（不存在返回 null） */
@@ -418,6 +438,9 @@ class Store {
             newKind = cls === 'agent_task' ? 'chat' : cls;
           } else if (prior.reason === 'manual_clean') {
             return { id, changed: false, added: 0, skipped: 'agent_task' };
+          } else if (prior.reason === 'manual_delete') {
+            // T10-3：批量删除时勾了「以后这些会话有新消息也不再抓取」：无论消息数都跳过
+            return { id, changed: false, added: 0, skipped: 'manual_delete' };
           } else if (prior.reason === 'auto_ingest') {
             const userTurns = countUserTurns(messages);
             if (userTurns <= Number(prior.user_turns) || classifyConversation(messages, this.classifyOptions(conv)).kind === 'agent_task') {
@@ -658,31 +681,33 @@ class Store {
     const off = Math.max(0, Math.trunc(Number(offset) || 0));
     return this.db.prepare(`SELECT id, source, source_locator, title, first_line, user_turns, msg_count,
       reason, project_id, backup_file, skipped_at FROM skipped_conversations
-      WHERE reason IN ('auto_ingest', 'manual_clean')
+      WHERE reason IN ('auto_ingest', 'manual_clean', 'manual_delete')
       ORDER BY skipped_at DESC, id ASC LIMIT ? OFFSET ?`).all(n, off).map(skippedRow);
   }
 
   countSkippedConversations() {
     const row = this.db.prepare(`SELECT COUNT(*) AS n FROM skipped_conversations
-      WHERE reason IN ('auto_ingest', 'manual_clean')`).get();
+      WHERE reason IN ('auto_ingest', 'manual_clean', 'manual_delete')`).get();
     return Number(row && row.n) || 0;
   }
 
   /** 记录页状态条：当前来源范围内的短会话 / 执行记录条数 */
   conversationKindCounts({ sources } = {}) {
-    const where = [];
+    const where = ['c.title_locked = 0 AND c.project_locked = 0 AND c.summary_locked = 0'];
     const args = [];
     if (sources && sources.length) {
-      where.push(`source IN (${sources.map(() => '?').join(',')})`);
+      where.push(`c.source IN (${sources.map(() => '?').join(',')})`);
       args.push(...sources);
     }
+    // T10-fix P5：口径与清理预览一致——锁定会话不算；开关关闭时不再提示待清理
+    const showAgent = this.getSkipAgentTasksEnabled();
     const row = this.db.prepare(`SELECT
-      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'trivial' THEN 1 ELSE 0 END) AS trivial,
-      SUM(CASE WHEN COALESCE(ai_kind, 'chat') = 'agent_task' THEN 1 ELSE 0 END) AS agent_task
-      FROM conversations ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args);
+      SUM(CASE WHEN COALESCE(c.ai_kind, 'chat') = 'trivial' THEN 1 ELSE 0 END) AS trivial,
+      SUM(CASE WHEN COALESCE(c.ai_kind, 'chat') = 'agent_task' THEN 1 ELSE 0 END) AS agent_task
+      FROM conversations c ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args);
     return {
       trivial: Number(row && row.trivial) || 0,
-      agentTask: Number(row && row.agent_task) || 0,
+      agentTask: showAgent ? Number(row && row.agent_task) || 0 : 0,
     };
   }
 
@@ -692,6 +717,8 @@ class Store {
    * 会话多时每 15ms 让出一次事件循环，避免卡住主线程。
    */
   async previewAgentTaskCleanup() {
+    // T10-fix P5：开关关闭时「待清理」不再存在（列表里已经直出这些会话），预览同步清空
+    if (!this.getSkipAgentTasksEnabled()) return [];
     const rows = this.db.prepare(`SELECT c.id, c.source, c.title, c.project_id, c.updated_at, c.message_count, c.stripped_blocks,
         COALESCE(c.ai_kind, 'chat') AS ai_kind
       FROM conversations c
@@ -733,36 +760,139 @@ class Store {
     return out;
   }
 
+  // ---------- T10-2：已入库会话按新规则重判（只改标记，不删除） ----------
+  /** 已写入的判定规则版本（kv 无记录视为 0 = 从没重判过） */
+  getClassifyRulesVersion() {
+    const v = Number(this.getKv(CLASSIFY_VERSION_KV));
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  needsClassifyRecheck() {
+    if (this.getClassifyRulesVersion() < CLASSIFY_RULES_VERSION) return true;
+    // T10-fix P4：开关代次变了（重新打开）也要再跑一次，即使规则版本没变
+    return this.getClassifyRecheckGeneration() !== this.getSkipAgentTasksGeneration();
+  }
+
+  /** 上次重判时记录的开关代次 */
+  getClassifyRecheckGeneration() {
+    const v = Number(this.getKv(CLASSIFY_RECHECK_GEN_KV));
+    return Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
+  }
+
+  /** 当前待清理候选数（ai_kind='agent_task'；T10-fix P5：与清理预览同口径，排除锁定与关闭开关的情况） */
+  countAgentTaskCandidates() {
+    if (!this.getSkipAgentTasksEnabled()) return 0;
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM conversations
+      WHERE COALESCE(ai_kind, 'chat') = 'agent_task'
+        AND title_locked = 0 AND project_locked = 0 AND summary_locked = 0`).get();
+    return Number(row && row.n) || 0;
+  }
+
   /**
-   * 用户确认清理执行记录（T9a-5）：
-   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/agent-tasks-<时间戳>.json 并回读校验条数；
-   * 2. 单事务删 messages / conversations（FTS 由触发器同步），写 skipped(reason='manual_clean')；
-   * 3. 任何一步失败整体回滚，不删任何事项、踩坑卡或记忆。
-   * 队列的 pause/resume 由 index.js 编排，本方法只负责数据与备份。
+   * 按当前规则重判已入库的 chat 会话。只改 ai_kind 标记（agent_task = 清理候选），绝不删除：
+   * - 排除任一锁定（用户手动改过标题 / 归属 / 摘要）与 skipped_conversations 里的 id（含 restored）；
+   * - trivial / agent_task 都推进整理水位，与采集时的状态机保持一致；
+   * - 每批 ≤ batchSize（默认 200）后让出一次事件循环，不阻塞界面；
+   * - 全部跑完才写入 kv 版本号；中途退出（没写版本）下次启动会重跑，重复标记无副作用。
+   * 返回 { ran, version, scanned, agentTask, trivial, notice }。
    */
-  async cleanupAgentTasks(ids) {
+  async reclassifyStoredConversations({ batchSize = 200, onBatch = null } = {}) {
+    const version = CLASSIFY_RULES_VERSION;
+    if (!this.needsClassifyRecheck()) {
+      return { ran: false, version, scanned: 0, markedAgent: 0, markedTrivial: 0, agentTask: 0, notice: false };
+    }
+    // 用户关掉了「不抓取 AI 执行记录」：此时不应把会话标成执行记录，等重新开启时再跑
+    if (!this.getSkipAgentTasksEnabled()) {
+      return { ran: false, version, reason: 'disabled', scanned: 0, markedAgent: 0, markedTrivial: 0, agentTask: 0, notice: false };
+    }
+    const size = Math.max(1, Math.min(Math.trunc(Number(batchSize) || 200), 200));
+    const rows = this.db.prepare(`SELECT c.id, c.source, c.stripped_blocks
+      FROM conversations c
+      WHERE COALESCE(c.ai_kind, 'chat') = 'chat'
+        AND c.title_locked = 0 AND c.project_locked = 0 AND c.summary_locked = 0
+        AND NOT EXISTS (SELECT 1 FROM skipped_conversations s WHERE s.id = c.id)
+      ORDER BY c.updated_at DESC, c.id ASC`).all();
+    const msgStmt = this.db.prepare('SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq');
+    const cntStmt = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?');
+    const setAgent = this.db.prepare(`UPDATE conversations SET ai_kind = 'agent_task',
+      ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?) WHERE id = ?`);
+    const setTrivial = this.db.prepare(`UPDATE conversations SET ai_kind = 'trivial',
+      ai_msg_watermark = MAX(COALESCE(ai_msg_watermark, 0), ?), ai_organized_at = COALESCE(ai_organized_at, ?),
+      ai_fail_count = 0 WHERE id = ?`);
+    let scanned = 0;
+    let markedAgent = 0;
+    let markedTrivial = 0;
+    for (let i = 0; i < rows.length; i += size) {
+      const batch = rows.slice(i, i + size);
+      const nextAgent = [];
+      const nextTrivial = [];
+      for (const row of batch) {
+        scanned++;
+        let kind = 'chat';
+        try {
+          const messages = msgStmt.all(row.id)
+            .map((m) => ({ role: m.role, content: String(m.content == null ? '' : m.content) }));
+          kind = classifyConversation(messages, {
+            source: row.source,
+            strippedBlocks: Number(row.stripped_blocks) || 0,
+          }).kind;
+        } catch {
+          kind = 'chat'; // 单条数据异常不影响整轮重判
+        }
+        if (kind === 'agent_task') nextAgent.push(row.id);
+        else if (kind === 'trivial') nextTrivial.push(row.id);
+      }
+      if (nextAgent.length || nextTrivial.length) {
+        this.tx(() => {
+          for (const id of nextAgent) setAgent.run(Number(cntStmt.get(id).n) || 0, id);
+          for (const id of nextTrivial) setTrivial.run(Number(cntStmt.get(id).n) || 0, Date.now(), id);
+        });
+        markedAgent += nextAgent.length;
+        markedTrivial += nextTrivial.length;
+      }
+      if (typeof onBatch === 'function') onBatch(batch.length, i / size);
+      // 让出事件循环：界面不因为重判卡住（最后一批之后不用让）
+      if (i + size < rows.length) await new Promise((r) => setImmediate(r));
+    }
+    this.setKv(CLASSIFY_VERSION_KV, String(version));
+    // T10-fix P4：记下本次重判对应的开关代次，重新打开开关后才会再判一次
+    this.setKv(CLASSIFY_RECHECK_GEN_KV, String(this.getSkipAgentTasksGeneration()));
+    const agentTask = this.countAgentTaskCandidates();
+    // 同一版本只提示一次；N=0 不提示也不记版本，之后出现了仍会提示
+    const notice = agentTask > 0 && Number(this.getKv(CLASSIFY_NOTICE_KV) || 0) !== version;
+    if (notice) this.setKv(CLASSIFY_NOTICE_KV, String(version));
+    return { ran: true, version, scanned, markedAgent, markedTrivial, agentTask, notice };
+  }
+
+  /** 取出所选会话（含全部消息），供 T9a-5 清理与 T10-3 批量删除共用；skipLocked 时跳过任一锁定会话 */
+  _collectConversationPicks(ids, { skipLocked = false } = {}) {
     const wanted = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x == null ? '' : x)).filter(Boolean))];
-    if (!wanted.length) return { deleted: 0, backupFile: '' };
     const picks = [];
     for (const id of wanted) {
       const conv = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
       if (!conv) continue;
-      // 预览已排除锁定会话；这里再防一层，避免直接传 id 绕过界面锁
-      if (Number(conv.title_locked) === 1 || Number(conv.project_locked) === 1 || Number(conv.summary_locked) === 1) continue;
+      if (skipLocked && (Number(conv.title_locked) === 1 || Number(conv.project_locked) === 1 || Number(conv.summary_locked) === 1)) continue;
       const messages = this.db.prepare(`SELECT seq, role, content, created_at FROM messages
         WHERE conversation_id = ? ORDER BY seq`).all(id)
         .map((m) => ({ seq: m.seq, role: m.role, content: m.content, createdAt: m.created_at }));
       picks.push({ ...conv, messages });
     }
-    if (!picks.length) return { deleted: 0, backupFile: '' };
+    return picks;
+  }
 
+  /**
+   * 导出所选会话完整 JSON 到 <数据目录>/backups/<prefix>-<时间戳>-<随机>.json 并回读校验条数。
+   * 校验不一致直接抛错，调用方必须停下、不得继续删除（T9a-5 清理 / T10-3 批量删除共用）。
+   * T10-fix P11：文件名带随机后缀（同一毫秒两次删除不会互相覆盖），每种前缀只保留最近 BACKUP_KEEP 份。
+   */
+  _exportConversationsBackup(picks, { prefix, version, action = '清理' } = {}) {
     const dir = path.join(dataDir(), 'backups');
     fs.mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFile = `agent-tasks-${stamp}.json`;
+    const backupFile = `${prefix}-${stamp}-${crypto.randomBytes(3).toString('hex')}.json`;
     const fullPath = path.join(dir, backupFile);
     const payload = {
-      version: 'mem0-agent-tasks-backup-v1',
+      version,
       exportedAt: new Date().toISOString(),
       conversations: picks,
     };
@@ -775,8 +905,52 @@ class Store {
       ? check.conversations.reduce((n, c) => n + (Array.isArray(c.messages) ? c.messages.length : 0), 0)
       : -1;
     if (checkConvs !== picks.length || checkMsgs !== expectedMsgs) {
-      throw new Error('备份校验失败：会话或消息条数不一致，已中止清理');
+      throw new Error(`备份校验失败：会话或消息条数不一致，已中止${action}`);
     }
+    this._pruneBackups(dir, prefix);
+    return backupFile;
+  }
+
+  /**
+   * T10-fix P11：同前缀的备份只保留最近 BACKUP_KEEP 份（按修改时间，最旧先删）。
+   * 清理是尽力而为：删不掉（被占用/权限）不影响本次删除，下次再试。
+   */
+  _pruneBackups(dir, prefix, keep = BACKUP_KEEP) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir).filter((n) => n.startsWith(`${prefix}-`) && n.endsWith('.json'));
+    } catch {
+      return;
+    }
+    if (names.length <= keep) return;
+    const aged = [];
+    for (const n of names) {
+      try {
+        aged.push({ n, t: fs.statSync(path.join(dir, n)).mtimeMs });
+      } catch {
+        // 刚被别的进程删掉：忽略
+      }
+    }
+    aged.sort((a, b) => a.t - b.t);
+    for (const { n } of aged.slice(0, Math.max(0, aged.length - keep))) {
+      try { fs.unlinkSync(path.join(dir, n)); } catch { /* 尽力而为 */ }
+    }
+  }
+
+  /**
+   * 用户确认清理执行记录（T9a-5）：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/agent-tasks-<时间戳>.json 并回读校验条数；
+   * 2. 单事务删 messages / conversations（FTS 由触发器同步），写 skipped(reason='manual_clean')；
+   * 3. 任何一步失败整体回滚，不删任何事项、踩坑卡或记忆。
+   * 队列的 pause/resume 由 index.js 编排，本方法只负责数据与备份。
+   */
+  async cleanupAgentTasks(ids) {
+    // 预览已排除锁定会话；这里再防一层，避免直接传 id 绕过界面锁
+    const picks = this._collectConversationPicks(ids, { skipLocked: true });
+    if (!picks.length) return { deleted: 0, backupFile: '' };
+    const backupFile = this._exportConversationsBackup(picks, {
+      prefix: 'agent-tasks', version: 'mem0-agent-tasks-backup-v1', action: '清理',
+    });
 
     const now = Date.now();
     const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
@@ -805,7 +979,7 @@ class Store {
 
   /**
    * 恢复抓取（T9a-6）：skipped 行不删，reason 改为 'restored'，同时清墓碑。
-   * - manual_clean 且备份文件还能找到该会话：从备份直接写回 conversations / messages，不删 file_cursors；
+   * - manual_clean / manual_delete 且备份文件还能找到该会话：从备份直接写回 conversations / messages，不删 file_cursors；
    * - 网页来源：只改状态，前端提示在网页上重新打开这段对话；
    * - 本机来源：删除 source_locator 对应的 file_cursors 行，由 index.js 随后触发一次扫描。
    */
@@ -818,7 +992,7 @@ class Store {
       if (row.reason === 'restored') return { restored: 'none' };
       this.db.prepare("UPDATE skipped_conversations SET reason = 'restored', skipped_at = ? WHERE id = ?").run(Date.now(), sid);
       this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?').run(sid);
-      if (row.reason === 'manual_clean' && row.backup_file) {
+      if ((row.reason === 'manual_clean' || row.reason === 'manual_delete') && row.backup_file) {
         if (this._restoreConversationFromBackup(row)) {
           return { restored: 'backup', source: row.source || '' };
         }
@@ -899,8 +1073,15 @@ class Store {
     if (since) { where.push('c.updated_at >= ?'); args.push(since); }
     if (until) { where.push('c.updated_at <= ?'); args.push(until); }
     // 记录页：默认隐藏短会话与执行记录；show-trivial 时只隐藏执行记录。其它调用方不传则保持全量
-    if (aiKind === 'visible') where.push("COALESCE(c.ai_kind, 'chat') NOT IN ('trivial', 'agent_task')");
-    else if (aiKind === 'with-trivial') where.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
+    // T10-fix P4：用户关掉「不抓取 AI 执行记录」后不再过滤 agent_task（已标的会话照常显示）
+    const showAgent = !this.getSkipAgentTasksEnabled();
+    if (aiKind === 'visible') {
+      where.push(showAgent
+        ? "COALESCE(c.ai_kind, 'chat') <> 'trivial'"
+        : "COALESCE(c.ai_kind, 'chat') NOT IN ('trivial', 'agent_task')");
+    } else if (aiKind === 'with-trivial') {
+      if (!showAgent) where.push("COALESCE(c.ai_kind, 'chat') <> 'agent_task'");
+    }
     const sql = `SELECT c.id, c.source, c.title, c.original_title, c.url, c.workspace, c.created_at, c.updated_at,
         c.message_count, c.ingest_method, c.project_id, c.summary, c.decisions_json, c.next_step, c.stripped_blocks,
         COALESCE(c.ai_kind, 'chat') AS ai_kind,
@@ -1192,6 +1373,108 @@ class Store {
       if (!row.e) return;
       this.db.prepare('INSERT OR REPLACE INTO deleted_conversations (id, msg_count, deleted_at) VALUES (?, ?, ?)').run(id, row.n, Date.now());
       this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+    });
+  }
+
+  /**
+   * T10-3：记录页批量删除（每 50 条一个事务）。与单条删除的区别只在墓碑类型与备份：
+   * 1. 先导出所选会话完整 JSON 到 <数据目录>/backups/deleted-*.json 并回读校验，失败不删；
+   * 2. neverRecapture=true → 写 skipped_conversations(reason='manual_delete')，以后有新消息也不再抓取，
+   *    设置页「已跳过的执行记录」里可恢复抓取（有备份时直接从备份写回）；
+   * 3. neverRecapture=false → 沿用 deleted_conversations 墓碑，有新消息会回来（与单条删除一致）；
+   * 4. 只删 conversations / messages，不动事项、踩坑卡与记忆。
+   * T10-fix P6：每 50 条一个事务、之间 await setImmediate 让出事件循环，界面不冻结；
+   * 中途失败时用内存里的完整快照把已删的批次补回去（对外仍是「全有或全无」）。
+   * 返回 Promise<{ deleted, backupFile, projects }>。
+   */
+  async deleteConversations(ids, { neverRecapture = false } = {}) {
+    const picks = this._collectConversationPicks(ids);
+    if (!picks.length) return { deleted: 0, backupFile: '', projects: [] };
+    const backupFile = this._exportConversationsBackup(picks, {
+      prefix: 'deleted', version: 'mem0-deleted-conversations-backup-v1', action: '删除',
+    });
+    const priorSkips = picks.map((c) => this.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(c.id));
+    const now = Date.now();
+    const insSkip = this.db.prepare(`INSERT INTO skipped_conversations(id, source, source_locator, title, first_line,
+      user_turns, msg_count, reason, project_id, backup_file, skipped_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'manual_delete', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source = excluded.source, source_locator = excluded.source_locator,
+        title = excluded.title, first_line = excluded.first_line, user_turns = excluded.user_turns,
+        msg_count = excluded.msg_count, reason = 'manual_delete', project_id = excluded.project_id,
+        backup_file = excluded.backup_file, skipped_at = excluded.skipped_at`);
+    const priorLocator = this.db.prepare('SELECT source_locator FROM skipped_conversations WHERE id = ?');
+    const insTomb = this.db.prepare('INSERT OR REPLACE INTO deleted_conversations (id, msg_count, deleted_at) VALUES (?, ?, ?)');
+    const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
+    const delConv = this.db.prepare('DELETE FROM conversations WHERE id = ?');
+    const CHUNK = 50;
+    const done = [];
+    try {
+      for (let i = 0; i < picks.length; i += CHUNK) {
+        const chunk = picks.slice(i, i + CHUNK);
+        this.tx(() => {
+          for (const c of chunk) {
+            const prior = priorLocator.get(c.id);
+            const locator = c.url || (prior && prior.source_locator) || null;
+            delMsgs.run(c.id);
+            delConv.run(c.id);
+            if (neverRecapture) {
+              insSkip.run(c.id, c.source, locator, c.title || '',
+                firstUserText(c.messages).slice(0, 120), countUserTurns(c.messages), c.messages.length,
+                c.project_id == null ? null : c.project_id, backupFile, now);
+            } else {
+              insTomb.run(c.id, c.messages.length, now);
+            }
+          }
+        });
+        done.push(...chunk);
+        // 让出事件循环（最后一批之后不用让）
+        if (i + CHUNK < picks.length) await new Promise((r) => setImmediate(r));
+      }
+    } catch (e) {
+      // 补回已经删掉的批次，再抛出原错误：调用方看到的是「整体失败、数据不动」
+      this._restoreDeletedPicks(done, { neverRecapture, priorSkips: priorSkips.slice(0, done.length) });
+      throw e;
+    }
+    return { deleted: picks.length, backupFile, projects: [...new Set(picks.map((c) => c.project_id).filter(Boolean))] };
+  }
+
+  /** 会话表的列名（批量删除失败补偿用；缓存一次） */
+  _conversationColumns() {
+    if (!this._convCols) this._convCols = this.db.prepare('PRAGMA table_info(conversations)').all().map((c) => c.name);
+    return this._convCols;
+  }
+
+  /**
+   * T10-fix P6：把批量删除中途失败时已经删掉的会话按内存快照写回（会话、消息、墓碑、skipped）。
+   * 快照来自 _collectConversationPicks，字段与删除前一致；FTS 由 messages 的触发器同步。
+   */
+  _restoreDeletedPicks(picks, { neverRecapture = false, priorSkips = [] } = {}) {
+    if (!picks.length) return;
+    const cols = this._conversationColumns();
+    const insConv = this.db.prepare(`INSERT OR REPLACE INTO conversations(${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`);
+    const insMsg = this.db.prepare('INSERT OR REPLACE INTO messages(id, conversation_id, seq, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+    const delTomb = this.db.prepare('DELETE FROM deleted_conversations WHERE id = ?');
+    const delSkip = this.db.prepare('DELETE FROM skipped_conversations WHERE id = ?');
+    const insSkipPrior = this.db.prepare(`INSERT OR REPLACE INTO skipped_conversations(id, source, source_locator, title, first_line,
+      user_turns, msg_count, reason, project_id, backup_file, skipped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    this.tx(() => {
+      picks.forEach((c, i) => {
+        insConv.run(...cols.map((k) => (c[k] === undefined ? null : c[k])));
+        for (const m of c.messages) {
+          insMsg.run(hash(c.id, String(m.seq)), c.id, m.seq, m.role, m.content, m.createdAt ?? null);
+        }
+        if (!neverRecapture) {
+          delTomb.run(c.id);
+        } else {
+          const prior = priorSkips[i];
+          if (prior) {
+            insSkipPrior.run(prior.id, prior.source, prior.source_locator, prior.title, prior.first_line,
+              prior.user_turns, prior.msg_count, prior.reason, prior.project_id, prior.backup_file, prior.skipped_at);
+          } else {
+            delSkip.run(c.id);
+          }
+        }
+      });
     });
   }
 

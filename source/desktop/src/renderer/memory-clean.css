@@ -325,6 +325,10 @@
 .mcp-tool-name { font-family: var(--font-mono); font-size: 12.5px; color: var(--accent); background: var(--accent-soft); padding: 1px 7px; border-radius: 5px; margin-right: 6px; }
 .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 90; padding: 8px 16px; border-radius: 99px; background: var(--text); color: var(--bg); font-size: 13px; font-weight: 500; box-shadow: var(--pop-shadow); pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; }
 .toast-undo { border: 0; background: rgba(255,255,255,.16); color: inherit; padding: 2px 9px; border-radius: 99px; font-size: 12px; font-weight: 600; cursor: pointer; }
+/* T10-2：可点击 toast（重判后首次发现执行记录） */
+.toast-click { cursor: pointer; }
+.toast-click:hover { opacity: .92; }
+.toast-go { font-weight: 600; text-decoration: underline; }
 :root[data-theme=dark] .toast-undo { background: rgba(0,0,0,.22); }
 .toast-undo:hover { opacity: .88; }
 
@@ -378,9 +382,52 @@
 .lsb-part { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .lsb-btn { border: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; padding: 0 2px; }
 .lsb-btn:hover { text-decoration: underline; }
+/* T10-2：执行记录状态条整条可点（打开清理预览） */
+.lsb-click { border-radius: 7px; cursor: pointer; }
+.lsb-click:hover { color: var(--text); }
+.lsb-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cleanup-row-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .cleanup-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cleanup-row-sub { font-size: 12px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cleanup-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .skipped-row { align-items: flex-start; }
 .skipped-end { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
+/* T10-3：记录页多选 / 分组全选 / 行菜单 / 批量删除确认框 */
+.list-ms-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin: 0 0 8px; min-height: 22px; }
+.list-ms-bar.on { padding: 6px 10px; border-radius: 9px; background: var(--surface); }
+.list-ms-bar .ms-count { font-size: 12px; color: var(--muted); margin-right: auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* T10-fix P12：多选工具条不换行；窄栏时只留图标，「已选 N」切成短文案 */
+.list-ms-bar.on { flex-wrap: nowrap; }
+.list-ms-bar .ms-count-short { display: none; }
+.list-ms-bar .btn { display: inline-flex; align-items: center; gap: 4px; }
+.list-ms-bar .btn svg, .list-ms-bar .quiet-btn svg { width: 13px; height: 13px; flex: none; }
+.list-ms-bar.ms-compact .quiet-btn, .list-ms-bar.ms-compact .btn { padding: 0 7px; }
+.list-ms-bar.ms-compact .ms-count-full, .list-ms-bar.ms-compact .ms-lbl { display: none; }
+.list-ms-bar.ms-compact .ms-count-short { display: inline; }
+.li.ms { display: flex; align-items: flex-start; gap: 8px; }
+.li.ms .r1 { flex: 1; min-width: 0; }
+.li.ms .snip { margin-left: 0; }
+.li.ms-on { background: var(--surface); box-shadow: inset 0 0 0 .5px var(--hair); }
+.ms-box { display: inline-flex; align-items: center; height: 22px; }
+.ms-ck { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ms-grp { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.ms-grp:hover { color: var(--text); }
+.grp-ms { display: flex; align-items: center; gap: 8px; }
+.grp-ms .grp-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.li-more-wrap { position: relative; display: inline-flex; }
+.li-more-btn { border: 0; background: none; color: var(--muted); font-size: 14px; line-height: 1; padding: 2px 4px; border-radius: 6px; opacity: 0; }
+.li:hover .li-more-btn, .li-more-wrap.pop-open .li-more-btn, .li-more-btn:focus-visible { opacity: 1; }
+.li-more-btn:hover { background: var(--bg); color: var(--text); }
+.menu.li-more { left: auto; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 168px; }
+.pgrp-hdrow { display: flex; align-items: center; gap: 6px; }
+.pgrp-hdrow .pgrp-hd { flex: 1; min-width: 0; }
+.modal-mask { position: fixed; inset: 0; z-index: 120; background: rgba(20, 20, 19, .32); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.modal { width: min(460px, 100%); max-height: 80vh; overflow: auto; background: var(--surface2); color: var(--text); border-radius: 14px; box-shadow: var(--pop-shadow); padding: 16px 18px 14px; display: grid; gap: 10px; }
+.modal-hd { font-size: 15px; font-weight: 600; }
+.modal-body { display: grid; gap: 8px; }
+.modal-txt { margin: 0; font-size: 13px; color: var(--text2); line-height: 1.6; }
+.modal-ck { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--text2); cursor: pointer; }
+.modal-ck input { margin: 3px 0 0; accent-color: var(--accent); }
+.modal-hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }

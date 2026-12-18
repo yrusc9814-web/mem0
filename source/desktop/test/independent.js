@@ -5659,10 +5659,13 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
   }
 
   // =====================================================================
-  // 2l. T9a-1 会话分类：agent_task / trivial / chat
+  // 2l. T9a-1 / T10-1 会话分类：agent_task / trivial / chat
   // =====================================================================
   {
-    const { classifyConversation, isFollowupSubstantive, scoreFirstMessage } = require(path.join(ROOT, 'src/main/classify'));
+    const {
+      classifyConversation, isFollowupSubstantive, scoreFirstMessage,
+      isMachineAuthored, isHumanShortFollowup, CLASSIFY_RULES_VERSION, normalizeConstraintText,
+    } = require(path.join(ROOT, 'src/main/classify'));
     // 按需补足正文到 ≥300 字，只追加中性说明，保持首条既有特征原样
     const pad = (text, n = 320) => {
       let s = String(text);
@@ -5750,7 +5753,9 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(classifyConversation(first('这是一段普通需求描述，需要实现一个列表页。'.repeat(20))).kind, 'chat');
       const short = '任务编号：T-9\n目标：小任务\n范围：无\n验收标准：通过\n仅限工作区';
       assert.ok([...short].length < 300);
-      assert.equal(scoreFirstMessage(short).hard, true, '工单特征本身满足硬工单计分');
+      // T10：硬工单加了「首条 ≥300 字」门槛，不足 300 字时即使工单特征齐全也不再算硬工单
+      assert.equal(scoreFirstMessage(short).hard, false, '正文不足 300 字不算硬工单');
+      assert.equal(scoreFirstMessage(short).fieldCount, 4, '工单字段仍照常计分');
       assert.equal(classifyConversation(first(short)).kind, 'chat', '但正文不足 300 字仍不算 agent_task');
     });
 
@@ -5804,6 +5809,111 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.equal(isFollowupSubstantive('请把这段代码的边界条件、异常路径和并发行为都解释一遍'), true);
       assert.equal(isFollowupSubstantive('`继续`'), false, '去掉反引号包裹内容后为空，按短附和');
       assert.equal(isFollowupSubstantive('`继续` 这段代码）'), false, '剩余不足 25 字且无问号/追问词，按短附和');
+    });
+
+    await t('2l classify', 'T10 回归样本：test/fixtures/agent-task-samples.json 逐条断言（4 条执行记录 + 7 条真人反例）', () => {
+      const pack = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/agent-task-samples.json'), 'utf8'));
+      assert.ok(Array.isArray(pack.samples) && pack.samples.length >= 10, '样本数');
+      assert.ok(pack.samples.filter((s) => s.expect === 'chat').length >= 6, '真人反例至少 6 条');
+      assert.ok(pack.samples.filter((s) => s.expect === 'agent_task').length >= 3, '执行记录样本至少 3 条');
+      for (const s of pack.samples) {
+        const r = classifyConversation(s.messages, { source: s.source || '', strippedBlocks: 0 });
+        assert.equal(r.kind, s.expect, `${s.name}（${s.why}）期望 ${s.expect}，实际 ${r.kind}`);
+      }
+    });
+
+    await t('2l classify', 'T10 约束词改正则：反引号/** 不再打断匹配，「、」「或」可连接多条命令', () => {
+      for (const text of [
+        '不要执行 `git commit`、`git reset` 或 `git push`',
+        '（不 `push`）',
+        '**严禁触碰或越界**',
+        '可只读参考仓库外的文档',
+        '明确不做（严禁触碰或越界）',
+        '工作目录与唯一 Git 仓库',
+        '落盘位置固定',
+        '前置强约束（必读）',
+        'tasks/RULES.md 里的规则',
+        'Gate 2 独立复核',
+        '阶段 commit 只到本地',
+        '验收人：主会话',
+      ]) assert.equal(scoreFirstMessage(`任务编号：T-1\n目标：做一件事\n${text}`).constraint, true, text);
+      assert.equal(scoreFirstMessage('请不要修改任何原始会话文件，也不要新增依赖').constraint, false, '「不要修改」不是 git 约束');
+      assert.equal(normalizeConstraintText('**不 `push`**'), '不 push');
+      assert.equal(CLASSIFY_RULES_VERSION, 3);
+    });
+
+    await t('2l classify', 'T10 机器味：工单字段 / [MAJOR-x] / 列表+代码 / 行号 / 小标题 / 报告词；真人短句不是机器味', () => {
+      for (const text of [
+        '目标：改一处\n范围：只改一个文件',
+        '修复清单：\n[MAJOR-1] key 缺失\n[MINOR-2] 文案错字',
+        '请处理：\n- `src/a.js` 的 retry()\n- `src/b.js` 的 timeout()\n- `src/c.js` 的 abort()',
+        `${'说明文字。'.repeat(40)}请对照 L3980-3990 修改。`,
+        `## 审核结论\n${'通过。'.repeat(80)}\n## 复核结果\n${'其余通过。'.repeat(20)}`,
+        `${'这次修复的说明写在这里，包含改动范围与验证方式，'.repeat(6)}交付物已放在 outputs 目录。`,
+      ]) assert.equal(isMachineAuthored(text), true, text.slice(0, 24));
+      for (const text of ['为什么这里还报错？', '改成蓝色吧', '不对，我说的是登录页', '你把这段代码的边界条件和异常路径都解释一遍']) {
+        assert.equal(isMachineAuthored(text), false, text);
+      }
+      assert.equal(isHumanShortFollowup('为什么这里还报错？'), true);
+      assert.equal(isHumanShortFollowup('改成蓝色吧'), false, '没有问号也没有追问词，不算短句追问');
+      assert.equal(isHumanShortFollowup(`${'为什么'.repeat(30)}？`), false, '≥80 字不算短句');
+    });
+
+    await t('2l classify', 'T10 软命中：1 条真人实质不再回 chat，≥2 条才回；短句追问一律回 chat；续跑不影响', () => {
+      const soft = pad('目标：把登录页改成品牌蓝。\n范围：只改登录页与主题变量。');
+      assert.equal(scoreFirstMessage(soft).hard, false);
+      assert.equal(classifyConversation(first(soft)).kind, 'agent_task', '无后续时软命中仍是执行记录');
+      assert.equal(classifyConversation(withFollowups(soft, '为什么这里还报错？')).kind, 'chat', '短句真人追问保护');
+      assert.equal(classifyConversation(withFollowups(soft, '请把这段代码的边界条件、异常路径和并发行为都解释一遍')).kind, 'agent_task', '单条长真人消息不再让软命中回 chat');
+      assert.equal(classifyConversation(withFollowups(soft, '请把这段代码的边界条件、异常路径和并发行为都解释一遍', '那断网了怎么办？')).kind, 'chat', '2 条真人实质 → chat');
+      assert.equal(classifyConversation(withFollowups(soft, '继续', '继续执行')).kind, 'agent_task', '续跑不影响判定');
+    });
+
+    await t('2l classify', 'T10 硬工单：机器清单不算真人实质，真人 2 条但占比 <50% 仍是执行记录', () => {
+      const m = '修复清单：\n[MAJOR-1] `src/a.js` 的 retry()\n[MAJOR-2] `src/b.js` 的 timeout()\n[MAJOR-3] `src/c.js` 的 abort()';
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', '那 Windows 下权限怎么处理？')).kind, 'chat', '2 条真人实质且占 100%');
+      assert.equal(classifyConversation(withFollowups(S1, '为什么不用方案二？', m, m, m, '那 Windows 下权限怎么处理？', m)).kind, 'agent_task', '真人 2/6 = 33% < 50%');
+    });
+
+    await t('2l classify', 'T10 全程机器对话兜底：首条只 1 分 + 后续 ≥2 条且 ≥80% 机器味、真人实质 0 条', () => {
+      const one = pad('目标：排查漏抓原因，把结论写成报告，样例放进测试夹具，别靠人工点。');
+      const m = '## 排查结果\n- [MAJOR-1] `classify.js` 约束词是死字面量\n- [MAJOR-2] 后续长消息被当成真人实质\n- [MINOR-1] 门槛太高';
+      assert.equal(scoreFirstMessage(one).score, 1);
+      assert.equal(classifyConversation(first(one)).kind, 'chat', '只有 1 分、无后续 → chat');
+      assert.equal(classifyConversation(withFollowups(one, m, m)).kind, 'agent_task', '后续全是机器清单 → 兜底');
+      assert.equal(classifyConversation(withFollowups(one, m)).kind, 'chat', '兜底要求后续 ≥2 条');
+      assert.equal(classifyConversation(withFollowups(one, m, '为什么这里还报错？')).kind, 'chat', '有真人实质不兜底');
+    });
+
+    await t('2l classify', 'T10-fix P7/P8/P9：英文工单、短复核算机器味、兜底不再要求首条 ≥300 字', () => {
+      // P7：英文工单字段 + Do not push 计分；纯英文按词数过长度门槛
+      const en = [
+        'Task ID: T-014',
+        'Goal: add a bounded retry policy to the upload pipeline so transient 502 responses do not fail a whole batch. Keep the public API unchanged and add one regression test.',
+        'Scope: only `src/upload/retry.ts` and `test/upload-retry.test.ts`. Do not push, do not commit, leave the worktree dirty for the reviewer.',
+        'Acceptance: `npm test -- upload` passes; the retry count is capped at 3 and logged once; no new dependency.',
+      ].join('\n');
+      const enR = classifyConversation(first(en), { source: 'dimcode' });
+      assert.equal(enR.kind, 'agent_task', '英文工单应识别');
+      assert.ok(scoreFirstMessage(en).fields.includes('Task ID'));
+      assert.ok(scoreFirstMessage(en).constraint, 'Do not push/commit 算执行约束');
+      // P8：短复核句也是机器味；a07 那种「贴给下一个会话」算派活
+      assert.equal(isMachineAuthored('## 复核结果\n- 分页循环没有处理空数组'), true);
+      assert.equal(isMachineAuthored('审核结论：不通过。'), true);
+      const a07 = pad('目标：修掉上传队列在断网重连后重复入队的问题。现象是断网 30 秒再恢复，同一个文件会同时出现在「等待」和「上传中」两个状态里，进度条来回跳。期望队列里同一个 fileId 只允许存在一个任务。\n范围：`src/renderer/upload-queue.js`、`test/upload-queue.test.js`，其它文件一律只看不改。改完把复现步骤写在回复里，方便我贴给下一个会话继续做。');
+      const a07R = classifyConversation([{ role: 'user', content: a07 }, { role: 'user', content: '第 3 项为什么没改？' }]);
+      assert.equal(a07R.hard, true, '派活标记让软命中升为硬工单');
+      assert.equal(a07R.kind, 'agent_task');
+      // P9：兜底去掉首条 ≥300 字要求（首条 1 个字段 + 3 条机器后续）
+      const short = '任务编号：T-105（详情页复制全文 · 第一步）\n这次只做第一步：详情页动作区加一个「复制全文」按钮。';
+      const r1 = '## 复核结果\n- `app.js` L2660：分页循环没有处理空数组的情况。\n审核结论：不通过。';
+      const r2 = '下一步工单 T-106：加「导出 .md」，验收标准是文件名取会话标题、非法字符替换为下划线。';
+      assert.ok([...short].length < 300, '首条不足 300 字');
+      assert.equal(classifyConversation([{ role: 'user', content: short }, { role: 'user', content: r1 }, { role: 'user', content: r2 }]).kind, 'agent_task', '兜底不再看首条长度');
+      // 短句真人保护仍对不像工单的软命中生效（h05 型）
+      const softHuman = pad('目标：把设置页的「数据目录」那一行改得更像一个入口：显示当前路径、旁边一个「打开」按钮，下面一行小字说明。');
+      const h05 = withFollowups(softHuman, '为什么这里显示 0 条？');
+      assert.equal(classifyConversation(h05).kind, 'chat', '没有约束/派活的软命中仍保护真人');
     });
   }
 
@@ -6587,6 +6697,289 @@ function msgs(store, id) { return store.getConversation(id, { limit: 2000 }).mes
       assert.match(block[0], /restored === 'rescan'[\s\S]*?ingestor\.scanOnce\(\)/);
       assert.match(block[0], /state = fullState\(\)/);
     });
+  }
+
+  // =====================================================================
+  // 2r. T10-2 已入库会话按新规则重判（只改标记，不删除）
+  // =====================================================================
+  {
+    const pack = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/agent-task-samples.json'), 'utf8'));
+    const sample = (name) => pack.samples.find((s) => s.name === name);
+    const kindOf = (s, id) => s.db.prepare('SELECT COALESCE(ai_kind, \'chat\') AS k FROM conversations WHERE id = ?').get(id).k;
+    /** 老版本库：全部按 chat 入库（关闭采集拦截后 upsert），再清掉版本号 */
+    const oldStore = () => {
+      const s = freshStore();
+      s.setSkipAgentTasksEnabled(false);
+      const ids = {};
+      pack.samples.forEach((x, i) => {
+        const c = s.upsertConversation({
+          source: x.source || 'claude-code', externalId: `t10-${x.name}`, ingestMethod: 'local',
+          title: x.name, updatedAt: 1_800_002_000_000 - i * 1000, messages: x.messages,
+        });
+        ids[x.name] = c.id;
+      });
+      s.setSkipAgentTasksEnabled(true);
+      s.db.prepare("DELETE FROM kv WHERE k = 'classify_rules_version'").run();
+      return { s, ids };
+    };
+
+    await t('2r 重判', '旧版本库：T-005/T-006 型变 agent_task 候选，真人反例不变；锁定与 restored 不动；版本写入后不再跑', async () => {
+      const { s, ids } = oldStore();
+      for (const id of Object.values(ids)) assert.equal(kindOf(s, id), 'chat', '老库一律 chat');
+      // 手动改过标题（title_locked）的会话不重判
+      s.db.prepare('UPDATE conversations SET title_locked = 1 WHERE id = ?').run(ids['t005-van278-dimcode']);
+      // 用户手动恢复过（skipped.reason = restored）的会话不重判
+      s._writeSkippedRow({ id: ids['t006-m4-dimcode'], source: 'dimcode', reason: 'restored' });
+      assert.equal(s.getClassifyRulesVersion(), 0);
+      assert.equal(s.needsClassifyRecheck(), true);
+
+      const r = await s.reclassifyStoredConversations();
+      assert.equal(r.ran, true);
+      assert.equal(r.version, 3);
+      assert.equal(r.scanned, pack.samples.length - 2, '锁定与 restored 不参与重判');
+      assert.equal(kindOf(s, ids['t005-van278-dimcode']), 'chat', '锁定会话不动');
+      assert.equal(kindOf(s, ids['t006-m4-dimcode']), 'chat', 'restored 会话不动');
+      for (const x of pack.samples) {
+        if (x.name === 't005-van278-dimcode' || x.name === 't006-m4-dimcode') continue;
+        assert.equal(kindOf(s, ids[x.name]), x.expect, `${x.name} 重判结果`);
+      }
+      assert.equal(r.agentTask, 2, '待清理候选数 = 其余 2 条执行记录样本');
+      assert.equal(r.notice, true, '首次出现候选 → 提示一次');
+      assert.equal(s.getClassifyRulesVersion(), 3);
+      // 已经跑完：同一版本再启动不会重跑
+      const again = await s.reclassifyStoredConversations();
+      assert.equal(again.ran, false);
+      assert.equal(again.notice, false);
+      // 版本回退后再跑一次：候选数仍 >0，但同一版本已经提示过 → 不再弹
+      s.setKv('classify_rules_version', '1');
+      const rerun = await s.reclassifyStoredConversations();
+      assert.equal(rerun.ran, true);
+      assert.equal(rerun.notice, false, '同一版本只提示一次');
+      s.close();
+    });
+
+    await t('2r 重判', 'trivial：只改标记并推进水位/记账已整理，不删除；批量上限与让出事件循环', async () => {
+      const { s, ids } = oldStore();
+      const triv = s.upsertConversation({
+        source: 'codex', externalId: 't10-trivial', ingestMethod: 'local',
+        messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好！' }],
+      });
+      const sizes = [];
+      const p = s.reclassifyStoredConversations({ batchSize: 2, onBatch: (n) => sizes.push(n) });
+      // 同步段只处理首批（最多 batchSize 条）后就让出，不等全部跑完
+      const partial = pack.samples.filter((x) => kindOf(s, ids[x.name]) === 'agent_task').length;
+      const r = await p;
+      assert.equal(r.ran, true);
+      assert.ok(sizes.length >= 2, '按批处理');
+      for (const n of sizes) assert.ok(n <= 2 && n <= 200, '每批 ≤ batchSize 且 ≤200');
+      assert.ok(partial < 4, '调用后同步段不应一次跑完所有候选（证明分批让出）');
+      assert.equal(kindOf(s, triv.id), 'trivial', '极短寒暄只改标记');
+      const row = s.db.prepare('SELECT ai_msg_watermark, ai_organized_at FROM conversations WHERE id = ?').get(triv.id);
+      assert.equal(row.ai_msg_watermark, 2, '水位推进到当前消息数');
+      assert.ok(row.ai_organized_at > 0, '标记已整理');
+      assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM conversations').get().n, pack.samples.length + 1, '不删除任何会话');
+      s.close();
+    });
+
+    await t('2r 重判', '关闭「不抓取 AI 执行记录」时不重判、不写版本；重新开启后补跑', async () => {
+      const { s, ids } = oldStore();
+      s.setSkipAgentTasksEnabled(false);
+      const r = await s.reclassifyStoredConversations();
+      assert.equal(r.ran, false);
+      assert.equal(r.reason, 'disabled');
+      assert.equal(s.getClassifyRulesVersion(), 0, '没跑就不写版本');
+      assert.equal(kindOf(s, ids['glint-tm4b1-role']), 'chat');
+      s.setSkipAgentTasksEnabled(true);
+      const r2 = await s.reclassifyStoredConversations();
+      assert.equal(r2.ran, true);
+      assert.equal(kindOf(s, ids['glint-tm4b1-role']), 'agent_task');
+      s.close();
+    });
+
+    await t('2r 重判', 'T10-fix P4/P5：关闭开关时记录页不过滤 agent_task、计数与预览为 0；重开时同一版本也再判一次', async () => {
+      const { s, ids } = oldStore();
+      const first = await s.reclassifyStoredConversations();
+      assert.equal(first.ran, true);
+      assert.equal(first.version, 3);
+      const markedNames = pack.samples.filter((x) => x.expect === 'agent_task').map((x) => x.name);
+      const markedIds = markedNames.map((n) => ids[n]);
+      for (const id of markedIds) {
+        assert.ok(!s.listConversations({ aiKind: 'visible' }).some((x) => x.id === id), `${id} 默认隐藏`);
+      }
+      // 关闭开关：列表不过滤，也不再算「待清理」
+      s.setSkipAgentTasksEnabled(false);
+      for (const id of markedIds) {
+        assert.ok(s.listConversations({ aiKind: 'visible' }).some((x) => x.id === id), `${id} 关闭后应显示`);
+      }
+      assert.equal(s.conversationKindCounts().agentTask, 0, '关闭时状态条不提示');
+      assert.equal(s.countAgentTaskCandidates(), 0);
+      assert.equal((await s.previewAgentTaskCleanup()).length, 0, '关闭时预览为空');
+      // 重新打开：规则版本没变，但开关代次变了 → 无条件再判一次
+      s.setSkipAgentTasksEnabled(true);
+      assert.equal(s.needsClassifyRecheck(), true, '开关代次变化应要求重判');
+      const again = await s.reclassifyStoredConversations();
+      assert.equal(again.ran, true);
+      assert.equal(again.version, 3);
+      assert.ok(s.conversationKindCounts().agentTask >= markedIds.length, '重开后恢复待清理计数');
+      assert.ok((await s.previewAgentTaskCleanup()).some((x) => x.id === markedIds[0]));
+      s.setSkipAgentTasksEnabled(false);
+      s.setSkipAgentTasksEnabled(true);
+      const third = await s.reclassifyStoredConversations();
+      assert.equal(third.ran, true, '再切换一次仍会重判');
+      s.close();
+    });
+
+    await t('2r 重判', 'index.js：启动后台重判并推 changed / classify-notice；开关重新开启时补跑', () => {
+      const src = fs.readFileSync(path.join(ROOT, 'src/main/index.js'), 'utf8');
+      assert.match(src, /reclassifyStoredConversations\(\{ batchSize: 200 \}\)/);
+      assert.match(src, /push\('classify-notice', \{ version: r\.version, agentTask: r\.agentTask \}\)/);
+      assert.match(src, /if \(enabled\) reclassifyInBackground\(\)/);
+      assert.match(src, /FIRST_SCAN_DELAY_MS \+ 800/);
+    });
+  }
+
+  // =====================================================================
+  // 2s. T10-3 记录页批量删除：备份 / 单事务 / 两种墓碑 / 事项会话数
+  // =====================================================================
+  {
+    const chatMsgs = (tag) => [
+      { role: 'user', content: `我们讨论一下 ${tag} 的排期、依赖关系、风险和验收标准，然后再安排人力。` },
+      { role: 'assistant', content: `好的，先拆解 ${tag} 的里程碑再排人力。` },
+    ];
+    const mk = (s, ext, tag, extra = {}) => s.upsertConversation({
+      source: 'claude-code', externalId: ext, ingestMethod: 'local', ...extra, messages: chatMsgs(tag),
+    }).id;
+    const hasConv = (s, id) => !!s.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id);
+    const tomb = (s, id) => s.db.prepare('SELECT * FROM deleted_conversations WHERE id = ?').get(id) || null;
+    const skipRow = (s, id) => s.db.prepare('SELECT * FROM skipped_conversations WHERE id = ?').get(id) || null;
+    const backups = () => fs.readdirSync(path.join(dataDir(), 'backups'));
+
+    await t('2s 批量删除', '不勾「不再抓取」：分块删除（每 50 条让出）+ deleted 备份可回读 + deleted_conversations 墓碑；隶属事项保留且会话数刷新', async () => {
+      const s = freshStore();
+      const p1 = s.saveProject({ name: '事项甲' });
+      const p2 = s.saveProject({ name: '事项乙' });
+      s.saveMemory({ group: '踩坑与经验库', title: '一条经验', body: '正文' });
+      const before = fs.readdirSync(path.join(dataDir(), 'backups')).length;
+      const a = mk(s, 'bd-a', '事项甲首页', { workspace: '/w/a' });
+      const b = mk(s, 'bd-b', '事项甲详情', { workspace: '/w/a' });
+      const c = mk(s, 'bd-c', '事项乙列表', { workspace: '/w/b' });
+      s.updateConversationMeta(a, { projectId: p1.id });
+      s.updateConversationMeta(b, { projectId: p1.id });
+      s.updateConversationMeta(c, { projectId: p2.id });
+      assert.equal(s.listConversations({ projectId: p1.id }).length, 2);
+      const r = await s.deleteConversations([a, b], { neverRecapture: false });
+      assert.equal(r.deleted, 2);
+      assert.match(r.backupFile, /^deleted-[\w:.-]+\.json$/i);
+      assert.deepEqual(r.projects, [p1.id], '返回受影响的事项 id，供界面刷新');
+      for (const id of [a, b]) {
+        assert.equal(hasConv(s, id), false, '会话已删除');
+        assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n, 0, '消息已删除');
+        assert.ok(tomb(s, id), '写入 deleted_conversations 墓碑');
+        assert.equal(skipRow(s, id), null, '未勾选时不写 skipped');
+      }
+      assert.ok(hasConv(s, c), '未选中的会话不受影响');
+      assert.equal(s.listConversations({ projectId: p1.id }).length, 0, '事项会话数刷新');
+      assert.equal(s.listConversations({ projectId: p2.id }).length, 1);
+      const projects = s.listProjects();
+      assert.deepEqual(projects.map((x) => x.id).sort(), [p1.id, p2.id].sort(), '事项本身不动');
+      assert.equal(s.listMemories({ group: '踩坑与经验库' }).length, 1, '记忆卡不动');
+      assert.equal(s.search('事项甲的排期').length, 0, '全文索引随删除清理');
+      // 备份可回读：会话条数与消息正文与删除前一致
+      const file = path.join(dataDir(), 'backups', r.backupFile);
+      const pack = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(pack.version, 'mem0-deleted-conversations-backup-v1');
+      assert.equal(pack.conversations.length, 2);
+      const aPack = pack.conversations.find((x) => x.id === a);
+      assert.equal(aPack.messages.length, 2);
+      assert.match(aPack.messages[0].content, /事项甲首页/);
+      assert.equal(fs.readdirSync(path.join(dataDir(), 'backups')).length, before + 1, '只新增一个备份文件');
+      s.close();
+    });
+
+    await t('2s 批量删除', '勾「以后不再抓取」：写 skipped(manual_delete)，不写墓碑；有新消息也不再入库；可恢复抓取', async () => {
+      const s = freshStore();
+      const a = mk(s, 'bd-never', '不再抓取的会话');
+      const r = await s.deleteConversations([a], { neverRecapture: true });
+      assert.equal(r.deleted, 1);
+      const row = skipRow(s, a);
+      assert.ok(row, '写入 skipped_conversations');
+      assert.equal(row.reason, 'manual_delete');
+      assert.equal(row.backup_file, r.backupFile);
+      assert.equal(tomb(s, a), null, '勾选时不写 deleted 墓碑');
+      assert.deepEqual(s.listSkippedConversations().map((x) => x.reason), ['manual_delete'], '已跳过列表包含批量删除');
+      assert.equal(s.countSkippedConversations(), 1);
+      // 有新消息（消息数变多）也仍然跳过
+      const again = s.upsertConversation({
+        source: 'claude-code', externalId: 'bd-never', ingestMethod: 'local',
+        messages: [...chatMsgs('不再抓取'), { role: 'user', content: '又来一条新消息，应该仍然不入库。' }],
+      });
+      assert.equal(again.skipped, 'manual_delete');
+      assert.ok(!hasConv(s, again.id), '不再抓取的会话不会被重新入库');
+      // 设置页「恢复抓取」：从 deleted 备份直接写回
+      const restored = s.restoreSkipped(a);
+      assert.equal(restored.restored, 'backup');
+      assert.ok(hasConv(s, a), '恢复后会话写回');
+      assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(a).n, 2);
+      assert.equal(skipRow(s, a).reason, 'restored');
+      assert.equal(s.listConversations({}).length, 1, '恢复后按普通会话出现');
+      s.close();
+    });
+
+    await t('2s 批量删除', '中途失败整体回滚：会话、消息、墓碑、skipped 全部保持原样，备份已落盘但没删数据', async () => {
+      const s = freshStore();
+      const beforeSet = new Set(backups());
+      const a = mk(s, 'bd-rb-a', '回滚会话甲');
+      const b = mk(s, 'bd-rb-b', '回滚会话乙');
+      s.db.exec(`CREATE TRIGGER t10_bd_boom BEFORE DELETE ON conversations
+        WHEN old.external_id = 'bd-rb-b' BEGIN SELECT RAISE(ABORT, 't10-injected'); END;`);
+      await assert.rejects(() => s.deleteConversations([a, b], { neverRecapture: true }), /t10-injected/);
+      s.db.exec('DROP TRIGGER t10_bd_boom');
+      for (const id of [a, b]) {
+        assert.ok(hasConv(s, id), '整批回滚：会话还在');
+        assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(id).n, 2, '消息还在');
+        assert.equal(skipRow(s, id), null, 'skipped 未写入');
+        assert.equal(tomb(s, id), null, '墓碑未写入');
+      }
+      const bd = backups().filter((x) => x.startsWith('deleted-') && !beforeSet.has(x));
+      assert.equal(bd.length, 1, '回滚前已导出备份（失败不会删数据）');
+      const pack = JSON.parse(fs.readFileSync(path.join(dataDir(), 'backups', bd[0]), 'utf8'));
+      assert.equal(pack.conversations.length, 2);
+      // 修复后重试成功
+      const r = await s.deleteConversations([a, b], { neverRecapture: false });
+      assert.equal(r.deleted, 2);
+      s.close();
+    });
+
+    await t('2s 批量删除', '空输入 / 不存在的 id：不写备份、不报错；单条删除行为保持 deleted 墓碑', async () => {
+      const s = freshStore();
+      const before = backups().length;
+      assert.deepEqual(await s.deleteConversations([], { neverRecapture: true }), { deleted: 0, backupFile: '', projects: [] });
+      assert.deepEqual(await s.deleteConversations(['ghost-id'], {}), { deleted: 0, backupFile: '', projects: [] });
+      assert.equal(backups().length, before, '没有可删会话时不产生备份');
+      const a = mk(s, 'bd-single', '单条删除');
+      s.deleteConversation(a);
+      assert.ok(tomb(s, a), '单条删除仍是 deleted 墓碑');
+      assert.equal(skipRow(s, a), null);
+      s.close();
+    });
+
+    await t('2s 批量删除', 'T10-fix P11：备份文件名带随机后缀、同前缀只保留最近 20 份', async () => {
+      const s = freshStore();
+      const names = [];
+      for (let i = 0; i < 23; i++) {
+        const id = mk(s, `bk-${i}`, `备份${i}`);
+        const r = await s.deleteConversations([id], { neverRecapture: false });
+        names.push(r.backupFile);
+      }
+      assert.equal(new Set(names).size, 23, '同一毫秒多次删除也不会重名');
+      assert.ok(names.every((n) => /^deleted-.*-[0-9a-f]{6}\.json$/.test(n)), `随机后缀：${names[0]}`);
+      const left = fs.readdirSync(path.join(dataDir(), 'backups')).filter((n) => n.startsWith('deleted-'));
+      assert.ok(left.length <= 20, `每种前缀只保留最近 20 份，实际 ${left.length}`);
+      assert.ok(left.includes(names[names.length - 1]), '最新一份还在');
+      assert.ok(!left.includes(names[0]), '最旧的一份被清掉');
+      s.close();
+    });
+
   }
 
   // =====================================================================
